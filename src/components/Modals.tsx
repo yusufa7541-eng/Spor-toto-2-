@@ -3,6 +3,7 @@ import { Check, Copy, X } from 'lucide-react';
 import { parseBulletinText } from '../data/initialWeek21';
 import { packColumns } from '../engine/packer';
 import { MatchItem, PickOption } from '../types/toto';
+import { copyToClipboard } from '../utils/clipboard';
 
 interface PackerModalProps {
   isOpen: boolean;
@@ -62,26 +63,28 @@ export const PackerModal: React.FC<PackerModalProps> = ({
     const text = picks
       .map((p, i) => `${i + 1}. ${matches[i]?.home ?? ''} - ${matches[i]?.away ?? ''}: ${p.join('/')}`)
       .join('\n');
-    navigator.clipboard?.writeText(text).then(() => {
-      setCopiedIdx(idx);
-      setTimeout(() => setCopiedIdx(null), 1600);
+    void copyToClipboard(text).then((ok) => {
+      if (ok) {
+        setCopiedIdx(idx);
+        setTimeout(() => setCopiedIdx(null), 1600);
+      }
     });
   };
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-start justify-center overflow-y-auto p-4"
+      className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-start justify-center overflow-y-auto p-4"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-3xl my-6 text-slate-100 shadow-2xl overflow-hidden">
-        <div className="flex items-start justify-between gap-4 p-5 border-b border-slate-800">
+      <div className="bg-white border border-slate-200 rounded-2xl w-full max-w-3xl my-6 text-slate-900 shadow-2xl overflow-hidden">
+        <div className="flex items-start justify-between gap-4 p-5 border-b border-slate-200 bg-slate-50/70">
           <div>
-            <h3 className="text-base font-bold text-slate-100">Siteye Kolay Giriş (Sistem Sıkıştırma)</h3>
-            <p className="text-xs text-slate-400 mt-1 tabular-nums">
+            <h3 className="text-base font-bold text-slate-900">Siteye Kolay Giriş (Sistem Sıkıştırma)</h3>
+            <p className="text-xs text-slate-600 mt-1 tabular-nums">
               {couponName} · {totalCols.toLocaleString('tr-TR')} kolon →{' '}
-              <span className="text-emerald-400 font-semibold">{blocks.length} adet sistem kuponu</span> · Toplam{' '}
+              <span className="text-emerald-700 font-semibold">{blocks.length} adet sistem kuponu</span> · Toplam{' '}
               {(totalCols * unitPrice).toLocaleString('tr-TR')} TL
             </p>
           </div>
@@ -89,16 +92,16 @@ export const PackerModal: React.FC<PackerModalProps> = ({
             type="button"
             onClick={onClose}
             aria-label="Kapat"
-            className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
+            className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-200/70 transition-colors cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>
         </div>
 
         <div className="p-5 space-y-4">
-          <p className="text-xs text-slate-300 leading-relaxed bg-slate-950/60 border border-slate-800 rounded-xl p-3">
+          <p className="text-xs text-slate-700 leading-relaxed bg-slate-50 border border-slate-200 rounded-xl p-3">
             Aşağıdaki her kartı bahis sitesinde tek bir kupon olarak işaretleyin. Bir maçta birden fazla tercih (ör.{' '}
-            <span className="font-mono font-bold text-amber-300">1 X</span>) yer alıyorsa sitede o maç için ilgili kutucukları birlikte seçin. Fazladan kolon veya ücret üretilmez.
+            <span className="font-mono font-bold text-amber-700">1 X</span>) yer alıyorsa sitede o maç için ilgili kutucukları birlikte seçin. Fazladan kolon veya ücret üretilmez.
           </p>
 
           <div className="space-y-3 max-h-[60vh] overflow-y-auto pr-1">
@@ -108,13 +111,13 @@ export const PackerModal: React.FC<PackerModalProps> = ({
                 <div
                   key={bi}
                   className={`border rounded-xl transition-opacity ${
-                    isDone ? 'border-emerald-700/60 bg-emerald-950/20 opacity-65' : 'border-slate-800 bg-slate-950/60'
+                    isDone ? 'border-emerald-300 bg-emerald-50/50 opacity-70' : 'border-slate-200 bg-slate-50/60'
                   }`}
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-slate-800/80">
-                    <div className="text-xs sm:text-sm font-semibold text-slate-100 tabular-nums">
+                  <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 border-b border-slate-200/80">
+                    <div className="text-xs sm:text-sm font-semibold text-slate-900 tabular-nums">
                       Kupon {bi + 1}{' '}
-                      <span className="text-slate-400 font-normal">
+                      <span className="text-slate-500 font-normal">
                         · {block.columnCount} kolon · {(block.columnCount * unitPrice).toLocaleString('tr-TR')} TL
                       </span>
                     </div>
@@ -122,17 +125,21 @@ export const PackerModal: React.FC<PackerModalProps> = ({
                       <button
                         type="button"
                         onClick={() => copyBlock(bi, block.picks)}
-                        className="inline-flex items-center gap-1 text-xs text-slate-300 hover:text-white px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 transition-colors cursor-pointer"
+                        className="inline-flex items-center gap-1 text-xs text-slate-700 hover:text-slate-900 px-2.5 py-1 rounded bg-white border border-slate-300 hover:bg-slate-100 transition-colors cursor-pointer"
                       >
-                        {copiedIdx === bi ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                        {copiedIdx === bi ? (
+                          <Check className="w-3.5 h-3.5 text-emerald-600" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
                         <span>{copiedIdx === bi ? 'Kopyalandı' : 'Kopyala'}</span>
                       </button>
-                      <label className="inline-flex items-center gap-1.5 text-xs text-slate-200 cursor-pointer select-none">
+                      <label className="inline-flex items-center gap-1.5 text-xs text-slate-800 font-medium cursor-pointer select-none">
                         <input
                           type="checkbox"
                           checked={isDone}
                           onChange={() => toggleDone(bi)}
-                          className="rounded border-slate-600 accent-emerald-500"
+                          className="rounded border-slate-300 accent-emerald-600"
                         />
                         <span>Girildi</span>
                       </label>
@@ -146,16 +153,16 @@ export const PackerModal: React.FC<PackerModalProps> = ({
                         <div
                           key={mi}
                           className={`flex items-center justify-between gap-2 px-2 py-1 rounded ${
-                            multi ? 'bg-amber-500/10' : ''
+                            multi ? 'bg-amber-50' : ''
                           }`}
                         >
-                          <span className="truncate text-slate-300">
-                            <span className="font-mono text-slate-500 mr-1.5">{mi + 1}.</span>
+                          <span className="truncate text-slate-700">
+                            <span className="font-mono text-slate-400 mr-1.5">{mi + 1}.</span>
                             {m?.home} – {m?.away}
                           </span>
                           <span
                             className={`font-mono font-bold tracking-wider shrink-0 ${
-                              multi ? 'text-amber-300' : 'text-emerald-400'
+                              multi ? 'text-amber-700' : 'text-emerald-700'
                             }`}
                           >
                             {picks.join(' ')}
@@ -222,16 +229,16 @@ export const ImportBulletinModal: React.FC<ImportBulletinModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-start justify-center overflow-y-auto p-4"
+      className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-sm flex items-start justify-center overflow-y-auto p-4"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="bg-slate-900 border border-slate-800 rounded-2xl w-full max-w-xl my-6 text-slate-100 shadow-2xl overflow-hidden">
-        <div className="flex items-center justify-between p-5 border-b border-slate-800">
+      <div className="bg-white border border-slate-200 rounded-2xl w-full max-w-xl my-6 text-slate-900 shadow-2xl overflow-hidden">
+        <div className="flex items-center justify-between p-5 border-b border-slate-200 bg-slate-50/70">
           <div>
-            <h3 className="text-base font-bold text-slate-100">Yeni Bülten Yükle (15 Maç)</h3>
-            <p className="text-xs text-slate-400 mt-0.5">
+            <h3 className="text-base font-bold text-slate-900">Yeni Bülten Yükle (15 Maç)</h3>
+            <p className="text-xs text-slate-600 mt-0.5">
               Maçları satır satır yapıştırın; tarih, saat ve halkoyu yüzdeleri isteğe bağlıdır.
             </p>
           </div>
@@ -239,7 +246,7 @@ export const ImportBulletinModal: React.FC<ImportBulletinModalProps> = ({
             type="button"
             onClick={onClose}
             aria-label="Kapat"
-            className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
+            className="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-200/70 transition-colors cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>
@@ -247,7 +254,7 @@ export const ImportBulletinModal: React.FC<ImportBulletinModalProps> = ({
 
         <form onSubmit={handleSubmit} className="p-5 space-y-4">
           <div className="flex items-center gap-3">
-            <label htmlFor="wk-input" className="text-xs font-medium text-slate-300">
+            <label htmlFor="wk-input" className="text-xs font-medium text-slate-700">
               Hafta Numarası:
             </label>
             <input
@@ -257,7 +264,7 @@ export const ImportBulletinModal: React.FC<ImportBulletinModalProps> = ({
               max={60}
               value={weekNo}
               onChange={(e) => setWeekNo(e.target.value)}
-              className="w-24 text-xs font-mono bg-slate-950 border border-slate-800 rounded-lg px-2.5 py-1.5 text-slate-100 focus:border-emerald-500 focus:outline-none"
+              className="w-24 text-xs font-mono bg-slate-50 border border-slate-300 rounded-lg px-2.5 py-1.5 text-slate-900 focus:border-emerald-600 focus:outline-none"
             />
           </div>
 
@@ -271,11 +278,11 @@ export const ImportBulletinModal: React.FC<ImportBulletinModalProps> = ({
             placeholder={
               '1. AEK Athens - Galatasaray 08.12 23:00 19 21 60\n2. AS Roma - Sporting Lizbon 08.12 23:00 70 18 12\n...'
             }
-            className="w-full text-xs font-mono bg-slate-950 border border-slate-800 focus:border-emerald-500 focus:outline-none rounded-xl p-3 text-slate-100 placeholder-slate-600"
+            className="w-full text-xs font-mono bg-slate-50 border border-slate-300 focus:border-emerald-600 focus:outline-none rounded-xl p-3 text-slate-900 placeholder-slate-400"
           />
 
           {error && (
-            <p className="text-xs text-rose-400 bg-rose-500/10 border border-rose-500/30 rounded-lg px-3 py-2">
+            <p className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
               {error}
             </p>
           )}
@@ -284,13 +291,13 @@ export const ImportBulletinModal: React.FC<ImportBulletinModalProps> = ({
             <button
               type="button"
               onClick={onClose}
-              className="px-4 py-2 rounded-lg text-xs font-medium text-slate-300 hover:bg-slate-800 transition-colors cursor-pointer"
+              className="px-4 py-2 rounded-lg text-xs font-medium text-slate-700 hover:bg-slate-100 transition-colors cursor-pointer"
             >
               Vazgeç
             </button>
             <button
               type="submit"
-              className="px-4 py-2 rounded-lg text-xs font-bold bg-emerald-500 hover:bg-emerald-400 text-slate-950 transition-colors cursor-pointer"
+              className="px-4 py-2 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs transition-colors cursor-pointer"
             >
               Bülteni Uygula
             </button>

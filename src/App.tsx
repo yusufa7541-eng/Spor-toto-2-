@@ -4,15 +4,18 @@ import {
   Bot,
   CalendarDays,
   ListChecks,
+  Sparkles,
   Ticket,
   Tv,
   Upload
 } from 'lucide-react';
 import { AiCouponTab } from './components/AiCouponTab';
 import { BulletinTab } from './components/BulletinTab';
+import { GeminiCouponTab } from './components/GeminiCouponTab';
 import { HistoryTab } from './components/HistoryTab';
 import { ImportBulletinModal, PackerModal } from './components/Modals';
 import { PlayedTab } from './components/PlayedTab';
+import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { YoutubeTab } from './components/YoutubeTab';
 import {
   createDefaultFilters,
@@ -20,7 +23,11 @@ import {
   INITIAL_WEEK_NO,
   INITIAL_YOUTUBE_CHANNELS
 } from './data/initialWeek21';
-import { buildAiCoupon } from './engine/aiCoupon';
+import {
+  buildAiCoupon,
+  recalculateAiVariantWithFilters,
+  selectAiProfile
+} from './engine/aiCoupon';
 import {
   generateFilteredColumns,
   getBlendedWeights,
@@ -29,12 +36,15 @@ import {
 } from './engine/totoEngine';
 import {
   AiCouponData,
+  AiFilterProfile,
   BulletinMode,
   FilterConfig,
   FilterPreset,
   FormResult,
+  GeminiCouponData,
   HistoryWeek,
   Last5Item,
+  LiveMatchStatus,
   MatchItem,
   PickOption,
   PlayedCoupon,
@@ -57,9 +67,47 @@ const STORAGE_KEYS = {
   ytChannels: 'st_v3_yt_channels',
   matchResults: 'st_v3_match_results',
   matchScores: 'st_v3_match_scores',
-  unitPrice: 'st_v3_unit_price',
-  aiCoupon: 'st_v3_ai_coupon'
+  aiCoupon: 'st_v3_ai_coupon',
+  geminiCoupon: 'st_v3_gemini_coupon'
 };
+
+function isMatchWindowActive(
+  matchList: MatchItem[],
+  statuses: Record<number, LiveMatchStatus>
+): boolean {
+  const nowMs = Date.now();
+  const trOffsetMs = 3 * 3600 * 1000;
+  const trNow = new Date(nowMs + trOffsetMs);
+  const year = trNow.getUTCFullYear();
+  const trMonth = trNow.getUTCMonth();
+
+  for (const m of matchList) {
+    const st = statuses[m.id];
+    if (st?.state === 'in') return true;
+    if (st?.kickoffISO) {
+      const kMs = Date.parse(st.kickoffISO);
+      if (Number.isFinite(kMs) && nowMs >= kMs - 5 * 60 * 1000 && nowMs <= kMs + 145 * 60 * 1000) {
+        return true;
+      }
+    }
+    const dm = (m.date || '').match(/^(\d{2})\.(\d{2})\s+(\d{2}):(\d{2})/);
+    if (dm) {
+      const dd = parseInt(dm[1], 10);
+      const mm = parseInt(dm[2], 10) - 1;
+      const hh = parseInt(dm[3], 10);
+      const min = parseInt(dm[4], 10);
+      let mYear = year;
+      if (mm === 0 && trMonth === 11) mYear = year + 1;
+      else if (mm === 11 && trMonth === 0) mYear = year - 1;
+      const kickoffTrMs = Date.UTC(mYear, mm, dd, hh, min);
+      const nowTrMs = nowMs + trOffsetMs;
+      if (nowTrMs >= kickoffTrMs - 5 * 60 * 1000 && nowTrMs <= kickoffTrMs + 145 * 60 * 1000) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 function loadJson<T>(key: string, fallback: T): T {
   try {
@@ -81,7 +129,8 @@ function saveJson<T>(key: string, value: T): void {
 
 const NAV_ITEMS: { id: TabId; label: string; mobileLabel: string; icon: React.ReactNode }[] = [
   { id: 'bulletin', label: 'Bülten & Filtre', mobileLabel: 'Bülten', icon: <ListChecks className="w-4 h-4" /> },
-  { id: 'ai', label: 'YZ Kupon', mobileLabel: 'YZ Kupon', icon: <Bot className="w-4 h-4" /> },
+  { id: 'ai', label: 'YZ Kupon', mobileLabel: 'YZ', icon: <Bot className="w-4 h-4" /> },
+  { id: 'gemini', label: 'Gemini Kuponu', mobileLabel: 'Gemini', icon: <Sparkles className="w-4 h-4" /> },
   { id: 'youtube', label: 'YouTube', mobileLabel: 'YouTube', icon: <Tv className="w-4 h-4" /> },
   { id: 'played', label: 'Oynadıklarım', mobileLabel: 'Kuponlar', icon: <Ticket className="w-4 h-4" /> },
   { id: 'history', label: 'Geçmiş & Kasa', mobileLabel: 'Geçmiş', icon: <Archive className="w-4 h-4" /> }
@@ -114,9 +163,10 @@ export default function App() {
   const [userNotes, setUserNotes] = useState<Record<number, string>>(() =>
     loadJson(STORAGE_KEYS.userNotes, {})
   );
-  const [unitPrice, setUnitPrice] = useState<number>(() =>
-    loadJson(STORAGE_KEYS.unitPrice, 10)
-  );
+  const unitPrice = 10;
+  const [liveStatuses, setLiveStatuses] = useState<Record<number, LiveMatchStatus>>({});
+  const [lastLiveSyncISO, setLastLiveSyncISO] = useState<string | null>(null);
+  const [hasLiveMatch, setHasLiveMatch] = useState(false);
   const [filters, setFilters] = useState<FilterConfig>(() =>
     loadJson(STORAGE_KEYS.filters, createDefaultFilters(INITIAL_MATCHES))
   );
@@ -134,7 +184,7 @@ export default function App() {
   const [playedCoupons, setPlayedCoupons] = useState<PlayedCoupon[]>(() =>
     loadJson(STORAGE_KEYS.playedCoupons, [])
   );
-  const [activePlayedCouponId, setActivePlayedCouponId] = useState<string>('current');
+  const [activePlayedCouponId, setActivePlayedCouponId] = useState<string>('all_played');
   const [historyWeeks, setHistoryWeeks] = useState<HistoryWeek[]>(() =>
     loadJson(STORAGE_KEYS.historyWeeks, [])
   );
@@ -147,6 +197,9 @@ export default function App() {
       maxTL: 400,
       strategy: 'balanced'
     })
+  );
+  const [geminiCoupon, setGeminiCoupon] = useState<GeminiCouponData | null>(() =>
+    loadJson<GeminiCouponData | null>(STORAGE_KEYS.geminiCoupon, null)
   );
 
   // Modals & UI feedback
@@ -191,8 +244,17 @@ export default function App() {
   useEffect(() => saveJson(STORAGE_KEYS.ytChannels, ytChannels), [ytChannels]);
   useEffect(() => saveJson(STORAGE_KEYS.matchResults, matchResults), [matchResults]);
   useEffect(() => saveJson(STORAGE_KEYS.matchScores, matchScores), [matchScores]);
-  useEffect(() => saveJson(STORAGE_KEYS.unitPrice, unitPrice), [unitPrice]);
   useEffect(() => saveJson(STORAGE_KEYS.aiCoupon, aiCoupon), [aiCoupon]);
+  useEffect(() => saveJson(STORAGE_KEYS.geminiCoupon, geminiCoupon), [geminiCoupon]);
+
+  const excludedColumnKeys = useMemo(() => {
+    const set = new Set<string>();
+    playedCoupons.forEach((cp) => {
+      if (!cp.isPlayed) return;
+      cp.columns.forEach((col) => set.add(col.join('')));
+    });
+    return set;
+  }, [playedCoupons]);
 
   // Live, pure branch-and-bound calculation (no stale state, no noisy toasts)
   const generation = useMemo(() => {
@@ -203,25 +265,91 @@ export default function App() {
       customBanko,
       customGroupIds,
       systemMode,
-      ytChannels
+      ytChannels,
+      geminiCoupon,
+      excludedColumnKeys
     });
-  }, [matches, selections, filters, customBanko, customGroupIds, systemMode, ytChannels]);
+  }, [
+    matches,
+    selections,
+    filters,
+    customBanko,
+    customGroupIds,
+    systemMode,
+    ytChannels,
+    geminiCoupon,
+    excludedColumnKeys
+  ]);
 
-  // Compute AI coupon on initial load if empty or missing new deep-filter stats
+  // Compute AI coupon (with all 3 filter options & applied filters) on initial load if empty or missing metadata
   useEffect(() => {
-    if ((aiCoupon.columns.length === 0 || !aiCoupon.stats) && matches.length === 15) {
+    if (
+      (aiCoupon.columns.length === 0 ||
+        !aiCoupon.stats ||
+        !aiCoupon.variants ||
+        !aiCoupon.variants.g14 ||
+        !aiCoupon.variants.g13 ||
+        !aiCoupon.variants.g12 ||
+        !aiCoupon.appliedFilters ||
+        !aiCoupon.systemMode) &&
+      matches.length === 15
+    ) {
       const generated = buildAiCoupon({
         matches,
         ytChannels,
+        geminiCoupon,
         unitPrice,
         minTL: aiCoupon.minTL || 300,
         maxTL: aiCoupon.maxTL || 400,
-        strategy: aiCoupon.strategy || 'balanced'
+        strategy: aiCoupon.strategy || 'balanced',
+        preferredProfile: aiCoupon.activeProfile || 'wide'
       });
       setAiCoupon(generated);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Keep AI coupon synced with latest Gemini coupon picks (40% Gemini weighting)
+  const geminiPicksSignature = useMemo(() => {
+    if (!geminiCoupon) return '';
+    return geminiCoupon.matches
+      .map((m) => `${m.id}:${m.home}|${m.away}:${(geminiCoupon.selections[m.id] ?? m.picks).join('')}`)
+      .join(';');
+  }, [geminiCoupon]);
+
+  const prevGeminiSigRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (prevGeminiSigRef.current === null) {
+      prevGeminiSigRef.current = geminiPicksSignature;
+      return;
+    }
+    if (prevGeminiSigRef.current === geminiPicksSignature) return;
+    prevGeminiSigRef.current = geminiPicksSignature;
+
+    if (matches.length === 15) {
+      const synced = buildAiCoupon({
+        matches,
+        ytChannels,
+        geminiCoupon,
+        unitPrice,
+        minTL: aiCoupon.minTL || 300,
+        maxTL: aiCoupon.maxTL || 400,
+        strategy: aiCoupon.strategy || 'balanced',
+        preferredProfile: aiCoupon.activeProfile || 'wide'
+      });
+      setAiCoupon(synced);
+    }
+  }, [
+    geminiPicksSignature,
+    matches,
+    ytChannels,
+    geminiCoupon,
+    unitPrice,
+    aiCoupon.minTL,
+    aiCoupon.maxTL,
+    aiCoupon.strategy,
+    aiCoupon.activeProfile
+  ]);
 
   // Handlers
   const handleTogglePick = useCallback((matchId: number, opt: PickOption) => {
@@ -247,7 +375,7 @@ export default function App() {
   const handleSetSmartValuePicks = useCallback(() => {
     const next: Record<number, PickOption[]> = {};
     const scored = matches.map((m) => {
-      const bw = getBlendedWeights(m, ytChannels);
+      const bw = getBlendedWeights(m, ytChannels, geminiCoupon);
       const sorted = (
         [
           ['1', bw.weights['1']],
@@ -276,7 +404,7 @@ export default function App() {
 
     setSelections(next);
     showToast('Karma model ağırlığına göre 1 kapalı + 5 çifte + 9 banko dolduruldu.');
-  }, [matches, ytChannels, showToast]);
+  }, [matches, ytChannels, geminiCoupon, showToast]);
 
   const handleClearSelections = useCallback(() => {
     setSelections({});
@@ -368,32 +496,114 @@ export default function App() {
   );
 
   const handleGenerateAi = useCallback(
-    (minTL: number, maxTL: number, strategy: 'balanced' | 'safe' | 'contrarian') => {
+    (
+      minTL: number,
+      maxTL: number,
+      strategy: 'balanced' | 'safe' | 'contrarian',
+      preferredProfile?: AiFilterProfile
+    ) => {
       const nextAi = buildAiCoupon({
         matches,
         ytChannels,
+        geminiCoupon,
         unitPrice,
         minTL,
         maxTL,
-        strategy
+        strategy,
+        preferredProfile: preferredProfile || aiCoupon.activeProfile || 'wide'
       });
       setAiCoupon(nextAi);
       showToast(
-        `YZ ${nextAi.columns.length} kolonluk (${(nextAi.columns.length * unitPrice).toLocaleString('tr-TR')} TL) kuponu hazırladı.`
+        `YZ 3 filtreli + 3 garantili kupon hazırladı (seçili: ${nextAi.columns.length} kolon · ${(nextAi.columns.length * unitPrice).toLocaleString('tr-TR')} TL).`
       );
     },
-    [matches, ytChannels, unitPrice, showToast]
+    [matches, ytChannels, geminiCoupon, unitPrice, aiCoupon.activeProfile, showToast]
   );
+
+  const handleSelectAiProfile = useCallback(
+    (profile: AiFilterProfile) => {
+      setAiCoupon((prev) => selectAiProfile(prev, profile));
+    },
+    []
+  );
+
+  const handleUpdateAiFilters = useCallback(
+    (nextFilters: FilterConfig, nextSystemMode?: SystemMode) => {
+      setAiCoupon((prev) =>
+        recalculateAiVariantWithFilters({
+          aiCoupon: prev,
+          matches,
+          ytChannels,
+          geminiCoupon,
+          nextFilters,
+          nextSystemMode
+        })
+      );
+    },
+    [matches, ytChannels, geminiCoupon]
+  );
+
+  const handleResetAiFilters = useCallback(() => {
+    setAiCoupon((prev) => {
+      const activeProfile = prev.activeProfile || 'wide';
+      const rebuilt = buildAiCoupon({
+        matches,
+        ytChannels,
+        geminiCoupon,
+        unitPrice,
+        minTL: prev.minTL || 300,
+        maxTL: prev.maxTL || 400,
+        strategy: prev.strategy || 'balanced',
+        preferredProfile: activeProfile
+      });
+      const freshVariant = rebuilt.variants?.[activeProfile];
+      if (!freshVariant) return rebuilt;
+      return {
+        ...prev,
+        selections: freshVariant.selections,
+        columns: freshVariant.columns,
+        appliedFilters: freshVariant.appliedFilters,
+        systemMode: freshVariant.systemMode,
+        customGroupIds: freshVariant.customGroupIds,
+        stats: freshVariant.stats,
+        variants: prev.variants
+          ? { ...prev.variants, [activeProfile]: freshVariant }
+          : rebuilt.variants
+      };
+    });
+    showToast('Aktif YZ kuponu filtreleri orijinal ayarlarına sıfırlandı.');
+  }, [matches, ytChannels, geminiCoupon, unitPrice, showToast]);
 
   const handleLoadAiToBulletin = useCallback(() => {
     if (Object.keys(aiCoupon.selections).length === 0) {
       showToast('Önce YZ kuponunu oluşturun.');
       return;
     }
+    const activeVariant = aiCoupon.activeProfile ? aiCoupon.variants?.[aiCoupon.activeProfile] : undefined;
+    const filtersToApply = aiCoupon.appliedFilters ?? activeVariant?.appliedFilters;
+    const groupToApply = aiCoupon.customGroupIds ?? activeVariant?.customGroupIds;
+    const modeToApply = aiCoupon.systemMode ?? activeVariant?.systemMode ?? 'exact';
+
     setSelections(aiCoupon.selections);
+    if (filtersToApply) {
+      setFilters({ ...filtersToApply });
+    }
+    if (groupToApply) {
+      setCustomGroupIds(new Set(groupToApply));
+    }
+    setCustomBanko({});
+    setSystemMode(modeToApply);
     setActiveTab('bulletin');
-    showToast('YZ tercihleri bülten düzenleyiciye aktarıldı.');
-  }, [aiCoupon.selections, showToast]);
+    showToast('YZ tercihleri, filtreleri ve sistem modu bültene aktarıldı.');
+  }, [
+    aiCoupon.selections,
+    aiCoupon.activeProfile,
+    aiCoupon.variants,
+    aiCoupon.appliedFilters,
+    aiCoupon.systemMode,
+    aiCoupon.customGroupIds,
+    showToast
+  ]);
 
   const handleApplyYtConsensus = useCallback(() => {
     const next: Record<number, PickOption[]> = {};
@@ -539,6 +749,7 @@ export default function App() {
         standingsHome?: string;
         standingsAway?: string;
         sources?: { title: string; uri: string }[];
+        provider?: 'multi-source' | 'gemini-search' | 'fallback';
       }> = Array.isArray(payload?.intel?.items) ? payload.intel.items : [];
       const intelStamp: string | undefined = payload?.intel?.updatedAtISO || undefined;
 
@@ -559,10 +770,7 @@ export default function App() {
               : '';
           const baseHighlights =
             srv.highlights && srv.highlights.length > 0 ? srv.highlights : base?.highlights ?? [];
-          const nextHighlights =
-            intel?.highlight && !baseHighlights.includes(intel.highlight)
-              ? [intel.highlight, ...baseHighlights].slice(0, 4)
-              : baseHighlights;
+          const nextHighlights = baseHighlights;
 
           const srvStandings =
             srv.standings && (srv.standings.home || srv.standings.away)
@@ -613,6 +821,7 @@ export default function App() {
                 : undefined,
             intelUpdatedAt: intelStamp,
             intelSources: intel?.sources,
+            intelProvider: intel?.provider,
             note: srv.note && srv.note !== 'Yeni hafta bülteni.' ? srv.note : base?.note ?? '',
             live_score: srv.live_score,
             live_result: srv.live_result
@@ -637,7 +846,8 @@ export default function App() {
                   lineups: oldM.lineups,
                   highlights: oldM.highlights,
                   intelUpdatedAt: oldM.intelUpdatedAt,
-                  intelSources: oldM.intelSources
+                  intelSources: oldM.intelSources,
+                  intelProvider: oldM.intelProvider
                 }
               : nm;
           });
@@ -699,7 +909,73 @@ export default function App() {
     }
   }, []);
 
-  // Automatic scheduled sync on load and every 15 minutes
+  const liveInFlightRef = useRef(false);
+
+  const syncLiveScores = useCallback(async () => {
+    if (liveInFlightRef.current || matchesRef.current.length === 0) return;
+    liveInFlightRef.current = true;
+    try {
+      const res = await fetch('/api/live-scores', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          matches: matchesRef.current.map((m) => ({
+            id: m.id,
+            home: m.home,
+            away: m.away,
+            date: m.date,
+            league: m.league
+          }))
+        })
+      });
+      if (!res.ok) return;
+      const payload = (await res.json()) as {
+        items?: Array<{
+          id: number;
+          score: string;
+          result: PickOption | null;
+          state: 'pre' | 'in' | 'post';
+          statusLabel: string;
+          kickoffISO?: string;
+        }>;
+        hasLive?: boolean;
+        updatedAtISO?: string;
+      };
+      if (!Array.isArray(payload.items)) return;
+
+      const statusNext: Record<number, LiveMatchStatus> = {};
+      const resultPatch: Record<number, PickOption | null> = {};
+      const scorePatch: Record<number, string> = {};
+
+      for (const it of payload.items) {
+        statusNext[it.id] = {
+          state: it.state,
+          label: it.statusLabel || '',
+          kickoffISO: it.kickoffISO
+        };
+        if (it.state === 'in' || it.state === 'post') {
+          if (it.result) resultPatch[it.id] = it.result;
+          if (it.score) scorePatch[it.id] = it.score;
+        }
+      }
+
+      setLiveStatuses(statusNext);
+      if (Object.keys(resultPatch).length > 0) {
+        setMatchResults((prev) => ({ ...prev, ...resultPatch }));
+      }
+      if (Object.keys(scorePatch).length > 0) {
+        setMatchScores((prev) => ({ ...prev, ...scorePatch }));
+      }
+      setHasLiveMatch(Boolean(payload.hasLive));
+      setLastLiveSyncISO(payload.updatedAtISO || new Date().toISOString());
+    } catch {
+      // keep existing live scores silently on transient network failures
+    } finally {
+      liveInFlightRef.current = false;
+    }
+  }, []);
+
+  // Automatic scheduled bulletin & intel sync on load and every 15 minutes
   useEffect(() => {
     void applyAutoData();
     const timer = setInterval(() => {
@@ -710,6 +986,24 @@ export default function App() {
       if (warmupRetryRef.current) window.clearTimeout(warmupRetryRef.current);
     };
   }, [applyAutoData]);
+
+  // Automatic live score polling: 30s during active match hours / live games, 3m when idle
+  const inLiveWindow = useMemo(
+    () => hasLiveMatch || isMatchWindowActive(matches, liveStatuses),
+    [hasLiveMatch, matches, liveStatuses]
+  );
+
+  useEffect(() => {
+    void syncLiveScores();
+  }, [syncLiveScores, activeTab, bulletinMode]);
+
+  useEffect(() => {
+    const intervalMs = inLiveWindow ? 30_000 : 180_000;
+    const timer = setInterval(() => {
+      void syncLiveScores();
+    }, intervalMs);
+    return () => clearInterval(timer);
+  }, [syncLiveScores, inLiveWindow]);
 
   const handleUpdateSquadInfo = useCallback(
     (
@@ -739,6 +1033,208 @@ export default function App() {
     [showToast]
   );
 
+  const [refreshingMatchId, setRefreshingMatchId] = useState<number | null>(null);
+
+  const handleRefreshMatchIntel = useCallback(
+    async (match: MatchItem, forceGemini = false) => {
+      setRefreshingMatchId(match.id);
+      try {
+        const res = await fetch('/api/intel/refresh-match', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            id: match.id,
+            home: match.home,
+            away: match.away,
+            date: match.date,
+            league: match.league,
+            forceGemini
+          })
+        });
+        const payload = (await res.json().catch(() => ({}))) as {
+          error?: string;
+          item?: {
+            missingHome?: string;
+            missingAway?: string;
+            lineupHome?: string;
+            lineupAway?: string;
+            highlight?: string;
+            formHome?: FormResult[];
+            formAway?: FormResult[];
+            last5Home?: Last5Item[];
+            last5Away?: Last5Item[];
+            standingsHome?: string;
+            standingsAway?: string;
+            sources?: { title: string; uri: string }[];
+            provider?: 'multi-source' | 'gemini-search' | 'fallback';
+          };
+          updatedAtISO?: string;
+          warning?: string;
+        };
+        if (!res.ok) {
+          showToast(payload?.error || 'Maç sakatlık verisi yenilenemedi.');
+          return;
+        }
+        const item = payload?.item;
+        if (!item) return;
+
+        setMatches((prev) =>
+          prev.map((m) =>
+            m.id === match.id
+              ? {
+                  ...m,
+                  missing: {
+                    home: item.missingHome !== undefined ? item.missingHome : m.missing.home,
+                    away: item.missingAway !== undefined ? item.missingAway : m.missing.away
+                  },
+                  lineups:
+                    item.lineupHome || item.lineupAway
+                      ? {
+                          home: item.lineupHome || m.lineups?.home || '',
+                          away: item.lineupAway || m.lineups?.away || ''
+                        }
+                      : m.lineups,
+                  highlights:
+                    item.highlight && item.highlight.trim()
+                      ? Array.from(new Set([item.highlight.trim(), ...(m.highlights ?? [])])).slice(0, 3)
+                      : m.highlights,
+                  form: {
+                    home: item.formHome?.length ? item.formHome : m.form.home,
+                    away: item.formAway?.length ? item.formAway : m.form.away
+                  },
+                  last5:
+                    item.last5Home?.length || item.last5Away?.length
+                      ? {
+                          home: item.last5Home?.length ? item.last5Home : m.last5?.home,
+                          away: item.last5Away?.length ? item.last5Away : m.last5?.away
+                        }
+                      : m.last5,
+                  standings: {
+                    home: item.standingsHome || m.standings.home,
+                    away: item.standingsAway || m.standings.away
+                  },
+                  intelUpdatedAt: payload.updatedAtISO || new Date().toISOString(),
+                  intelSources: item.sources,
+                  intelProvider: item.provider
+                }
+              : m
+          )
+        );
+        if (payload.warning) {
+          showToast(payload.warning);
+        } else {
+          showToast(
+            forceGemini
+              ? `${match.home} – ${match.away} Gemini ile güncellendi.`
+              : `${match.home} – ${match.away} kadro ve eksik verileri güncellendi.`
+          );
+        }
+      } catch {
+        showToast('Maç verisi yenilenirken bağlantı hatası oluştu.');
+      } finally {
+        setRefreshingMatchId((curr) => (curr === match.id ? null : curr));
+      }
+    },
+    [showToast]
+  );
+
+  const [isSyncingApiFootball, setIsSyncingApiFootball] = useState(false);
+
+  const handleSyncApiFootballBulletin = useCallback(async () => {
+    setIsSyncingApiFootball(true);
+    try {
+      const res = await fetch('/api/intel/scan-injuries', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          matches: matchesRef.current.map((m) => ({
+            id: m.id,
+            home: m.home,
+            away: m.away,
+            date: m.date,
+            league: m.league
+          }))
+        })
+      });
+      const payload = (await res.json()) as {
+        message?: string;
+        error?: string;
+        updatedAtISO?: string;
+        items?: Array<{
+          id: number;
+          missingHome?: string;
+          missingAway?: string;
+          lineupHome?: string;
+          lineupAway?: string;
+          highlight?: string;
+          formHome?: FormResult[];
+          formAway?: FormResult[];
+          last5Home?: Last5Item[];
+          last5Away?: Last5Item[];
+          standingsHome?: string;
+          standingsAway?: string;
+          sources?: { title: string; uri: string }[];
+          provider?: 'multi-source' | 'gemini-search' | 'fallback';
+        }>;
+      };
+      if (!res.ok) {
+        showToast(payload?.error || 'Sakatlık taraması başarısız oldu.');
+        return;
+      }
+      if (Array.isArray(payload.items) && payload.items.length > 0) {
+        const intelMap = new Map(payload.items.map((it) => [it.id, it]));
+        const stamp = payload.updatedAtISO || new Date().toISOString();
+        setMatches((prev) =>
+          prev.map((m) => {
+            const it = intelMap.get(m.id);
+            if (!it) return m;
+            return {
+              ...m,
+              missing: {
+                home: it.missingHome !== undefined ? it.missingHome : m.missing.home,
+                away: it.missingAway !== undefined ? it.missingAway : m.missing.away
+              },
+              lineups:
+                it.lineupHome || it.lineupAway
+                  ? {
+                      home: it.lineupHome || m.lineups?.home || '',
+                      away: it.lineupAway || m.lineups?.away || ''
+                    }
+                  : m.lineups,
+              highlights:
+                it.highlight && it.highlight.trim()
+                  ? Array.from(new Set([it.highlight.trim(), ...(m.highlights ?? [])])).slice(0, 3)
+                  : m.highlights,
+              form: {
+                home: it.formHome?.length ? it.formHome : m.form.home,
+                away: it.formAway?.length ? it.formAway : m.form.away
+              },
+              last5:
+                it.last5Home?.length || it.last5Away?.length
+                  ? {
+                      home: it.last5Home?.length ? it.last5Home : m.last5?.home,
+                      away: it.last5Away?.length ? it.last5Away : m.last5?.away
+                    }
+                  : m.last5,
+              standings: {
+                home: it.standingsHome || m.standings.home,
+                away: it.standingsAway || m.standings.away
+              },
+              intelUpdatedAt: stamp,
+              intelSources: it.sources,
+              intelProvider: it.provider
+            };
+          })
+        );
+      }
+      showToast(payload.message || 'Web sakatlık taraması tamamlandı.');
+    } catch {
+      showToast('Web sakatlık taraması sırasında bağlantı hatası oluştu.');
+    } finally {
+      setIsSyncingApiFootball(false);
+    }
+  }, [showToast]);
+
   const dateSpan = useMemo(() => {
     const ds = matches
       .map((m) => (m.date || '').slice(0, 5))
@@ -749,15 +1245,15 @@ export default function App() {
 
   return (
     <div
-      className={`min-h-screen bg-[#090e1a] text-slate-100 ${
+      className={`min-h-screen bg-[#f4f7f5] text-slate-900 ${
         activeTab === 'bulletin' && bulletinMode === 'play'
           ? 'pb-28 md:pb-16'
           : 'pb-20 md:pb-10'
       }`}
     >
       {/* Strict 3-Zone Top Bar Contract */}
-      <header className="sticky top-0 z-40 bg-[#090e1a]/90 backdrop-blur-md border-b border-slate-800/80">
-        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-8">
+      <header className="sticky top-0 z-40 bg-white/95 backdrop-blur-md border-b border-slate-200/90 shadow-xs">
+        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3 sm:gap-8">
           {/* Zone 1: Single-line Brand Wordmark */}
           <a
             href="#top"
@@ -765,13 +1261,13 @@ export default function App() {
               e.preventDefault();
               setActiveTab('bulletin');
             }}
-            className="text-lg font-display font-extrabold tracking-tight text-slate-100 whitespace-nowrap shrink-0"
+            className="text-lg font-display font-extrabold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
           >
-            Spor Toto Analiz
+            Spor Toto <span className="text-emerald-600">Analiz</span>
           </a>
 
-          {/* Zone 2: 5 Concise Single-line Nav Links */}
-          <nav className="hidden md:flex items-center gap-6" aria-label="Ana Menü">
+          {/* Zone 2: Concise Single-line Nav Links */}
+          <nav className="hidden md:flex items-center gap-4 lg:gap-5" aria-label="Ana Menü">
             {NAV_ITEMS.map((item) => {
               const active = activeTab === item.id;
               return (
@@ -781,8 +1277,8 @@ export default function App() {
                   onClick={() => setActiveTab(item.id)}
                   className={`py-5 text-sm font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     active
-                      ? 'text-emerald-400 border-emerald-400'
-                      : 'text-slate-400 border-transparent hover:text-slate-100'
+                      ? 'text-emerald-700 font-semibold border-emerald-600'
+                      : 'text-slate-600 border-transparent hover:text-slate-900'
                   }`}
                 >
                   {item.label}
@@ -799,7 +1295,7 @@ export default function App() {
                 handleGenerateAi(aiCoupon.minTL || 300, aiCoupon.maxTL || 400, aiCoupon.strategy || 'balanced');
                 setActiveTab('ai');
               }}
-              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-bold bg-emerald-500 hover:bg-emerald-400 text-slate-950 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <Bot className="w-3.5 h-3.5" />
               <span>YZ Kuponu Hazırla</span>
@@ -810,39 +1306,40 @@ export default function App() {
 
       {/* Main Content Container */}
       <main id="top" className="max-w-[1440px] mx-auto px-4 sm:px-6 py-6 space-y-6">
-        {/* Compact Atmospheric Week & Workspace Banner */}
-        <section className="relative rounded-2xl border border-slate-800 overflow-hidden bg-slate-900">
+        {/* Vibrant Daylight Matchday Hero Banner */}
+        <section className="relative rounded-2xl border border-emerald-200/80 overflow-hidden bg-emerald-900 shadow-sm">
           {!heroImgError && (
             <img
-              src="/src/assets/images/stadium_night_pitch_1796642730461.jpg"
-              alt="Gece ışıklandırmalı stadyum zemini"
+              src="/src/assets/images/hero_sunny_stadium_1796651451260.jpg"
+              alt="Güneşli modern futbol stadyumu ve yeşil saha"
               referrerPolicy="no-referrer"
               onError={() => setHeroImgError(true)}
-              className="absolute inset-0 w-full h-full object-cover opacity-35"
+              className="absolute inset-0 w-full h-full object-cover opacity-80"
             />
           )}
-          <div className="relative bg-gradient-to-r from-slate-950/95 via-slate-950/85 to-emerald-950/75 px-5 py-5 sm:px-6 flex flex-wrap items-center justify-between gap-4">
-            <div className="space-y-1">
-              <div className="text-xs text-slate-400 flex items-center gap-2 tabular-nums">
-                <CalendarDays className="w-3.5 h-3.5 text-emerald-400" />
+          <div className="relative bg-gradient-to-r from-emerald-950/90 via-slate-900/75 to-emerald-900/40 px-5 py-6 sm:px-7 flex flex-wrap items-center justify-between gap-4">
+            <div className="space-y-1.5">
+              <div className="text-xs text-emerald-200 font-medium flex items-center gap-2 tabular-nums">
+                <CalendarDays className="w-3.5 h-3.5 text-emerald-300" />
                 <span>{weekNo}. Hafta</span>
                 <span aria-hidden="true">·</span>
                 <span>{dateSpan}</span>
                 <span aria-hidden="true">·</span>
                 <span>Kolon Bedeli: {unitPrice} TL</span>
               </div>
-              <h1 className="text-xl sm:text-2xl font-display font-bold text-slate-100 text-balance">
+              <h1 className="text-xl sm:text-2xl font-display font-bold text-white text-balance">
                 15 Maçlık Program, Garantili İndirgeme ve Kupon Takibi
               </h1>
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              <PWAInstallButton onShowToast={showToast} />
               <button
                 type="button"
                 onClick={() => setImportOpen(true)}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-slate-800/90 hover:bg-slate-700 text-slate-100 border border-slate-700 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-bold bg-white hover:bg-emerald-50 text-slate-900 border border-white/50 shadow-xs transition-colors whitespace-nowrap shrink-0 cursor-pointer"
               >
-                <Upload className="w-3.5 h-3.5 text-emerald-400" />
+                <Upload className="w-3.5 h-3.5 text-emerald-600" />
                 <span>Bülten Yükle</span>
               </button>
             </div>
@@ -885,7 +1382,8 @@ export default function App() {
             userNotes={userNotes}
             onUpdateNote={(id, txt) => setUserNotes((p) => ({ ...p, [id]: txt }))}
             unitPrice={unitPrice}
-            onChangeUnitPrice={setUnitPrice}
+            playedColumnCount={excludedColumnKeys.size}
+            liveStatuses={liveStatuses}
             filters={filters}
             onChangeFilters={setFilters}
             onResetFilters={() => {
@@ -926,7 +1424,12 @@ export default function App() {
               });
             }}
             ytChannels={ytChannels}
+            geminiCoupon={geminiCoupon}
             onUpdateSquadInfo={handleUpdateSquadInfo}
+            onRefreshMatchIntel={handleRefreshMatchIntel}
+            refreshingMatchId={refreshingMatchId}
+            onSyncApiFootball={handleSyncApiFootballBulletin}
+            isSyncingApiFootball={isSyncingApiFootball}
             onShowToast={showToast}
           />
         )}
@@ -935,13 +1438,84 @@ export default function App() {
           <AiCouponTab
             matches={matches}
             ytChannels={ytChannels}
+            geminiCoupon={geminiCoupon}
             userSelections={selections}
             aiCoupon={aiCoupon}
             unitPrice={unitPrice}
             onGenerateAi={handleGenerateAi}
+            onSelectProfile={handleSelectAiProfile}
+            onUpdateAiFilters={handleUpdateAiFilters}
+            onResetAiFilters={handleResetAiFilters}
             onLoadAiToBulletin={handleLoadAiToBulletin}
-            onSaveAiCoupon={(customName) => handleSaveCoupon(customName, aiCoupon.columns, true)}
+            onSaveAiCoupon={(customName) => {
+              const activeLabel =
+                aiCoupon.activeProfile && aiCoupon.variants?.[aiCoupon.activeProfile]
+                  ? ` (${aiCoupon.variants[aiCoupon.activeProfile].title.split('·')[0].trim()})`
+                  : '';
+              handleSaveCoupon(customName || `YZ Kuponu${activeLabel}`, aiCoupon.columns, true);
+            }}
             onApplyYtConsensus={handleApplyYtConsensus}
+            onShowToast={showToast}
+          />
+        )}
+
+        {activeTab === 'gemini' && (
+          <GeminiCouponTab
+            currentMatches={matches}
+            ytChannels={ytChannels}
+            geminiCoupon={geminiCoupon}
+            unitPrice={unitPrice}
+            onUpdateGeminiCoupon={(nextGem) => {
+              setGeminiCoupon(nextGem);
+              if (nextGem?.matches?.length === 15) {
+                setMatches((prev) =>
+                  prev.map((m, idx) => {
+                    const gm =
+                      nextGem.matches.find((g) => g.id === m.id) || nextGem.matches[idx];
+                    if (!gm) return m;
+                    const gAnalysis =
+                      gm.analysis && gm.analysis.length > 0
+                        ? gm.analysis
+                        : gm.reason
+                          ? [gm.reason]
+                          : m.highlights;
+                    return {
+                      ...m,
+                      highlights: gAnalysis,
+                      note: gm.reason || m.note
+                    };
+                  })
+                );
+              }
+            }}
+            onSaveToPool={(name, cols) => handleSaveCoupon(name, cols, true)}
+            onLoadToBulletin={({ matches: gMatches, selections: gSel, filters: gFilters, systemMode: gMode }) => {
+              const oldKey = matches.map((m) => `${m.home}|${m.away}`).join(',');
+              const newKey = gMatches.map((m) => `${m.home}|${m.away}`).join(',');
+              if (oldKey !== newKey && gMatches.length === 15) {
+                setMatches(gMatches);
+                setMatchResults({});
+                setMatchScores({});
+              } else if (gMatches.length === 15) {
+                setMatches((prev) =>
+                  prev.map((m, idx) => {
+                    const gm = gMatches[idx];
+                    if (!gm) return m;
+                    return {
+                      ...m,
+                      highlights: gm.highlights?.length ? gm.highlights : m.highlights,
+                      note: gm.note || m.note
+                    };
+                  })
+                );
+              }
+              setSelections(gSel);
+              setFilters(gFilters);
+              setCustomBanko({});
+              setSystemMode(gMode);
+              setActiveTab('bulletin');
+              showToast('Gemini kuponu, maç analizleri ve filtreleri bültene aktarıldı.');
+            }}
             onShowToast={showToast}
           />
         )}
@@ -996,6 +1570,10 @@ export default function App() {
           <PlayedTab
             matches={matches}
             matchResults={matchResults}
+            matchScores={matchScores}
+            liveStatuses={liveStatuses}
+            lastLiveSyncISO={lastLiveSyncISO}
+            hasLiveMatch={hasLiveMatch}
             playedCoupons={playedCoupons}
             activeCouponId={activePlayedCouponId}
             onSelectCouponId={setActivePlayedCouponId}
@@ -1060,7 +1638,7 @@ export default function App() {
       {/* Mobile Bottom Navigation (<= 15% height) */}
       <nav
         aria-label="Mobil Menü"
-        className="md:hidden fixed bottom-0 inset-x-0 z-40 h-14 bg-[#090e1a]/95 backdrop-blur-md border-t border-slate-800 grid grid-cols-5"
+        className="md:hidden fixed bottom-0 inset-x-0 z-40 h-14 bg-white/95 backdrop-blur-md border-t border-slate-200 grid grid-cols-6"
       >
         {NAV_ITEMS.map((item) => {
           const active = activeTab === item.id;
@@ -1070,7 +1648,7 @@ export default function App() {
               type="button"
               onClick={() => setActiveTab(item.id)}
               className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors cursor-pointer ${
-                active ? 'text-emerald-400' : 'text-slate-400'
+                active ? 'text-emerald-700 font-semibold' : 'text-slate-500'
               }`}
             >
               {item.icon}
@@ -1080,11 +1658,12 @@ export default function App() {
         })}
       </nav>
 
-      {/* Toast Notification */}
+      {/* Toast Notification & Offline Status */}
+      <OfflineIndicator />
       {toastMsg && (
         <div
           role="status"
-          className="fixed bottom-28 md:bottom-16 right-4 z-50 bg-slate-900 border border-slate-700 text-slate-100 text-xs font-medium px-4 py-3 rounded-xl shadow-2xl max-w-sm"
+          className="fixed bottom-28 md:bottom-16 right-4 z-50 bg-slate-900 border border-slate-800 text-white text-xs font-medium px-4 py-3 rounded-xl shadow-xl max-w-sm"
         >
           {toastMsg}
         </div>

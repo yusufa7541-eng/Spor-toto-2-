@@ -1,21 +1,32 @@
 import { createDefaultFilters } from '../data/initialWeek21';
 import {
   AiCouponData,
+  AiCouponVariant,
+  AiFilterProfile,
   FilterConfig,
+  GeminiCouponData,
+  GenerationResult,
   MatchItem,
   PickOption,
   SystemMode,
   YouTubeChannel
 } from '../types/toto';
-import { generateFilteredColumns, getBlendedWeights } from './totoEngine';
+import {
+  generateFilteredColumns,
+  getBlendedWeights,
+  getDefaultFavorite,
+  PICK_OPTIONS
+} from './totoEngine';
 
 export interface AiGenerationParams {
   matches: MatchItem[];
   ytChannels: YouTubeChannel[];
+  geminiCoupon?: GeminiCouponData | null;
   unitPrice: number;
   minTL: number;
   maxTL: number;
   strategy: 'balanced' | 'safe' | 'contrarian';
+  preferredProfile?: AiFilterProfile;
 }
 
 interface MatchUncertaintyInfo {
@@ -23,29 +34,98 @@ interface MatchUncertaintyInfo {
   top1: [PickOption, number];
   top2: [PickOption, number];
   top3: [PickOption, number];
-  entropy: number; // 0..1 normalized Shannon entropy
-  margin: number; // top1 - top2 in %
-  uncertainty: number; // 0..100 composite uncertainty score
-  ytSpread: number; // number of distinct picks across YouTube channels
+  idealFav: PickOption;
+  entropy: number;
+  margin: number;
+  uncertainty: number;
+  ytSpread: number;
 }
+
+const SYSTEM_MODE_LABELS: Record<SystemMode, string> = {
+  exact: 'Tam Filtre',
+  g14: '14 Garantili',
+  g13: '13 Garantili',
+  g12: '12 Garantili'
+};
+
+const PROFILE_META: Record<
+  AiFilterProfile,
+  { title: string; subtitle: string; mode: SystemMode }
+> = {
+  wide: {
+    title: '1. Geniş Filtre',
+    subtitle: '1/X/2 seçimi çok · Sadece filtre (indirgemesiz)',
+    mode: 'exact'
+  },
+  medium: {
+    title: '2. Orta Filtre',
+    subtitle: 'Dengeli 1/X/2 · Sadece filtre (indirgemesiz)',
+    mode: 'exact'
+  },
+  focused: {
+    title: '3. Az Filtre',
+    subtitle: '1/X/2 seçimi az · Hafif filtre (indirgemesiz)',
+    mode: 'exact'
+  },
+  g14: {
+    title: '4. 14 Garantili',
+    subtitle: 'Geniş kapsam + filtreleme + 14 garantili indirgeme',
+    mode: 'g14'
+  },
+  g13: {
+    title: '5. 13 Garantili',
+    subtitle: 'Çok geniş kapsam + filtreleme + 13 garantili indirgeme',
+    mode: 'g13'
+  },
+  g12: {
+    title: '6. 12 Garantili',
+    subtitle: 'Maksimum kapsam + filtreleme + 12 garantili indirgeme',
+    mode: 'g12'
+  }
+};
 
 function evaluateMatchUncertainties(
   matches: MatchItem[],
-  ytChannels: YouTubeChannel[]
+  ytChannels: YouTubeChannel[],
+  geminiCoupon?: GeminiCouponData | null,
+  strategy: 'balanced' | 'safe' | 'contrarian' = 'balanced'
 ): MatchUncertaintyInfo[] {
   return matches.map((m) => {
-    const bw = getBlendedWeights(m, ytChannels);
-    const total = Math.max(1, bw.weights['1'] + bw.weights.X + bw.weights['2']);
-    const probs = [bw.weights['1'] / total, bw.weights.X / total, bw.weights['2'] / total];
+    const bw = getBlendedWeights(m, ytChannels, geminiCoupon);
+    const pubFav = getDefaultFavorite(m);
+
+    // Strategy-aware ranking that still keeps ideal/most-played option prominent
+    const adj: Record<PickOption, number> = {
+      '1': bw.weights['1'],
+      X: bw.weights.X,
+      '2': bw.weights['2']
+    };
+
+    if (strategy === 'safe') {
+      adj[pubFav] += 10;
+      if (pubFav !== 'X') adj.X = Math.max(4, adj.X - 4);
+    } else if (strategy === 'contrarian') {
+      // Gentle boost to non-favorite value pick without letting draws swamp sides
+      if (bw.valuePick && bw.valuePick !== 'X') {
+        adj[bw.valuePick] += 5;
+      } else {
+        const altSide: PickOption = pubFav === '1' ? '2' : '1';
+        if (m.pct[altSide] >= 22) adj[altSide] += 4;
+      }
+      if (m.pct.X >= 25) adj.X += 3;
+    }
+
+    const total = Math.max(1, adj['1'] + adj.X + adj['2']);
+    const probs = [adj['1'] / total, adj.X / total, adj['2'] / total];
     const entropy =
       -probs.reduce((acc, p) => (p > 0.001 ? acc + p * Math.log(p) : acc), 0) /
       Math.log(3);
 
     const sorted = (
       [
-        ['1', bw.weights['1']],
-        ['X', bw.weights.X],
-        ['2', bw.weights['2']]
+        ['1', adj['1']],
+        ['X', adj.X],
+        ['2', adj['2']]
       ] as [PickOption, number][]
     ).sort((a, b) => b[1] - a[1]);
 
@@ -55,7 +135,6 @@ function evaluateMatchUncertainties(
     });
 
     const margin = sorted[0][1] - sorted[1][1];
-    // Composite uncertainty: entropy (60%) + narrow margin (30%) + YouTube disagreement (10%)
     const marginFactor = Math.max(0, 1 - margin / 55);
     const ytFactor = ytDistinct.size >= 3 ? 1 : ytDistinct.size === 2 ? 0.5 : 0;
     const uncertainty = Math.round((entropy * 0.6 + marginFactor * 0.3 + ytFactor * 0.1) * 100);
@@ -65,6 +144,7 @@ function evaluateMatchUncertainties(
       top1: sorted[0],
       top2: sorted[1],
       top3: sorted[2],
+      idealFav: pubFav,
       entropy,
       margin,
       uncertainty,
@@ -73,64 +153,397 @@ function evaluateMatchUncertainties(
   });
 }
 
+function buildSelectionsFromCounts(
+  byUncertainty: MatchUncertaintyInfo[],
+  pickCounts: Map<number, 1 | 2 | 3>
+): Record<number, PickOption[]> {
+  const selections: Record<number, PickOption[]> = {};
+  byUncertainty.forEach((item) => {
+    const cnt = pickCounts.get(item.m.id) ?? 1;
+    const chosen =
+      cnt === 3
+        ? [item.top1[0], item.top2[0], item.top3[0]]
+        : cnt === 2
+          ? [item.top1[0], item.top2[0]]
+          : [item.top1[0]];
+    selections[item.m.id] = PICK_OPTIONS.filter((o) => chosen.includes(o));
+  });
+  return selections;
+}
+
+function evaluateColumnsDistributionQuality(
+  matches: MatchItem[],
+  selections: Record<number, PickOption[]>,
+  columns: PickOption[][],
+  evaluated: MatchUncertaintyInfo[],
+  strategy: 'balanced' | 'safe' | 'contrarian'
+): { avgDraws: number; dominanceViolations: number; qualityPenalty: number } {
+  if (columns.length === 0) {
+    return { avgDraws: 0, dominanceViolations: 0, qualityPenalty: 1000 };
+  }
+
+  let totalDraws = 0;
+  const colCounts = matches.map(() => ({ '1': 0, X: 0, '2': 0 }));
+
+  for (let c = 0; c < columns.length; c++) {
+    const col = columns[c];
+    for (let i = 0; i < matches.length; i++) {
+      const pick = col[i];
+      colCounts[i][pick]++;
+      if (pick === 'X') totalDraws++;
+    }
+  }
+
+  const avgDraws = totalDraws / columns.length;
+  let dominanceViolations = 0;
+  let penalty = 0;
+
+  for (let i = 0; i < matches.length; i++) {
+    const m = matches[i];
+    const sel = selections[m.id] ?? [];
+    if (sel.length < 2) continue;
+
+    const info = evaluated[i];
+    const ideal = info.top1[0]; // top blended/public pick
+    const pubFav = info.idealFav;
+    const counts = colCounts[i];
+
+    // Check if draw beats the ideal side when ideal !== 'X'
+    if (ideal !== 'X' && sel.includes(ideal) && sel.includes('X')) {
+      if (counts.X > counts[ideal]) {
+        dominanceViolations++;
+        penalty += strategy === 'contrarian' ? 1.2 : 3.5;
+      }
+    }
+    // Check if public favorite itself (when clearly >= 42%) is behind X
+    if (pubFav !== 'X' && (m.pct[pubFav] ?? 0) >= 42 && sel.includes(pubFav) && sel.includes('X')) {
+      if (counts.X > counts[pubFav]) {
+        dominanceViolations++;
+        penalty += strategy === 'contrarian' ? 1.5 : 4.0;
+      }
+    }
+    // Check if top1 is trailing any alternative when top1 has a clear edge
+    if (sel.includes(ideal) && info.margin >= 6) {
+      const maxOther = Math.max(
+        ...PICK_OPTIONS.filter((o) => o !== ideal && sel.includes(o)).map((o) => counts[o]),
+        0
+      );
+      if (maxOther > counts[ideal]) {
+        penalty += strategy === 'contrarian' ? 0.6 : 1.8;
+      }
+    }
+  }
+
+  const drawSoftCap = strategy === 'safe' ? 2.1 : strategy === 'balanced' ? 2.5 : 3.2;
+  if (avgDraws > drawSoftCap) {
+    penalty += (avgDraws - drawSoftCap) * (strategy === 'contrarian' ? 1.0 : 2.5);
+  }
+
+  return { avgDraws, dominanceViolations, qualityPenalty: penalty };
+}
+
+function scoreBudgetFit(
+  cols: number,
+  minCols: number,
+  maxCols: number,
+  targetCols: number,
+  rawCount: number,
+  qualityPenalty: number,
+  minDesiredRaw = 0
+): number {
+  if (cols === 0) return 1e9;
+  if (cols >= minCols && cols <= maxCols) {
+    const rawBonus =
+      minDesiredRaw > 0 && rawCount >= minDesiredRaw
+        ? 0.35
+        : Math.min(0.15, Math.log10(Math.max(1, rawCount)) * 0.04);
+    // Inside budget: reward quality dominance & anti-draw balance first, then wide coverage & target proximity
+    return qualityPenalty + Math.abs(cols - targetCols) * 0.04 - rawBonus;
+  }
+  const dist = cols > maxCols ? cols - maxCols : minCols - cols;
+  return 100 + dist + qualityPenalty * 0.5;
+}
+
 /**
- * Generates an uncertainty-driven, deeply filtered AI coupon inside [minTL, maxTL].
- * - Does NOT hardcode Kapalı/Çifte/Banko counts: assigns 3-way / 2-way / 1-way dynamically
- *   based on each match's entropy, margin, form parity, and YouTube disagreement.
- * - Expands the raw base coverage wide enough to include genuine uncertain matches,
- *   then applies multi-layer statistical filters (expected surprise bell-curve, draws, upsets,
- *   home/away balance, consecutive streaks, and uncertain-cluster constraints) down to budget.
+ * Computes conditional expectations ONLY inside the currently selected options
+ * so banko matches contribute 0/1 deterministically and draw/surprise bounds
+ * never force draws onto remaining matches.
  */
-export function buildAiCoupon(params: AiGenerationParams): AiCouponData {
-  const { matches, ytChannels, unitPrice, minTL, maxTL, strategy } = params;
+function computeSelectionConditionals(
+  matches: MatchItem[],
+  selections: Record<number, PickOption[]>,
+  ytChannels: YouTubeChannel[],
+  geminiCoupon?: GeminiCouponData | null
+) {
+  let selExpSurp = 0;
+  let selExpDraw = 0;
+  let selExpHome = 0;
+  let selExpAway = 0;
+  let possibleSurp = 0;
+  let possibleDraw = 0;
+  let possibleUpset = 0;
+  let possibleHome = 0;
+  let possibleAway = 0;
 
-  const safeUnit = Math.max(1, unitPrice);
-  const minCols = Math.max(1, Math.floor(minTL / safeUnit));
-  const maxCols = Math.max(minCols, Math.floor(maxTL / safeUnit));
-  const targetCols = Math.round((minCols + maxCols) / 2);
+  matches.forEach((m) => {
+    const sel = selections[m.id] ?? [];
+    if (sel.length === 0) return;
 
-  const evaluated = evaluateMatchUncertainties(matches, ytChannels);
-  // Sort descending by uncertainty so index 0 is the most unpredictable match
-  const byUncertainty = [...evaluated].sort((a, b) => b.uncertainty - a.uncertainty);
+    const fav = getDefaultFavorite(m);
+    const bw = getBlendedWeights(m, ytChannels, geminiCoupon).weights;
+    const selSum = Math.max(
+      1,
+      sel.reduce((acc, o) => acc + Math.max(2, bw[o]), 0)
+    );
 
-  // 1) Organic uncertainty-based assignment (no fixed K/C counts!)
+    if (sel.some((o) => o !== fav)) possibleSurp++;
+    if (sel.includes('X')) possibleDraw++;
+    if (sel.some((o) => o !== 'X' && o !== fav)) possibleUpset++;
+    if (sel.includes('1')) possibleHome++;
+    if (sel.includes('2')) possibleAway++;
+
+    sel.forEach((o) => {
+      const p = Math.max(2, bw[o]) / selSum;
+      if (o !== fav) selExpSurp += p;
+      if (o === 'X') selExpDraw += p;
+      if (o === '1') selExpHome += p;
+      if (o === '2') selExpAway += p;
+    });
+  });
+
+  return {
+    selExpSurp,
+    selExpDraw,
+    selExpHome,
+    selExpAway,
+    possibleSurp,
+    possibleDraw,
+    possibleUpset,
+    possibleHome,
+    possibleAway
+  };
+}
+
+export function formatAppliedFiltersSummary(
+  profile: AiFilterProfile,
+  systemMode: SystemMode,
+  activeFilters: FilterConfig,
+  counts: { kapali: number; cifte: number; banko: number }
+): string {
+  const modeLabel = SYSTEM_MODE_LABELS[systemMode];
+  return profile === 'focused'
+    ? `Mod: ${modeLabel} · ${counts.kapali}K · ${counts.cifte}Ç · ${counts.banko}B | Hafif Filtre: Sürpriz ${activeFilters.totalSurpMin}–${activeFilters.totalSurpMax} · Beraberlik ${activeFilters.drawMin}–${activeFilters.drawMax} · Ardışık (1≤${activeFilters.maxSeq1}, X≤${activeFilters.maxSeqX}, 2≤${activeFilters.maxSeq2})`
+    : `Mod: ${modeLabel} · ${counts.kapali}K · ${counts.cifte}Ç · ${counts.banko}B | Sürpriz ${activeFilters.totalSurpMin}–${activeFilters.totalSurpMax} · Beraberlik ${activeFilters.drawMin}–${activeFilters.drawMax} · Ters ${activeFilters.upsetMin}–${activeFilters.upsetMax} · Ardışık (1≤${activeFilters.maxSeq1}, X≤${activeFilters.maxSeqX}, 2≤${activeFilters.maxSeq2})`;
+}
+
+export function recalculateAiVariantWithFilters(params: {
+  aiCoupon: AiCouponData;
+  matches: MatchItem[];
+  ytChannels: YouTubeChannel[];
+  geminiCoupon?: GeminiCouponData | null;
+  nextFilters: FilterConfig;
+  nextSystemMode?: SystemMode;
+}): AiCouponData {
+  const { aiCoupon, matches, ytChannels, geminiCoupon, nextFilters, nextSystemMode } = params;
+  const activeProfile: AiFilterProfile = aiCoupon.activeProfile || 'wide';
+  const curVariant = aiCoupon.variants?.[activeProfile];
+  const selections = curVariant?.selections ?? aiCoupon.selections;
+  const customGroupIds = curVariant?.customGroupIds ?? aiCoupon.customGroupIds ?? [];
+  const systemMode = nextSystemMode ?? curVariant?.systemMode ?? aiCoupon.systemMode ?? 'exact';
+
+  const result = generateFilteredColumns({
+    matches,
+    selections,
+    filters: nextFilters,
+    customBanko: {},
+    customGroupIds: new Set(customGroupIds),
+    systemMode,
+    ytChannels,
+    geminiCoupon
+  });
+
+  const kapaliCount = matches.filter((m) => selections[m.id]?.length === 3).length;
+  const cifteCount = matches.filter((m) => selections[m.id]?.length === 2).length;
+  const bankoCount = matches.filter((m) => selections[m.id]?.length === 1).length;
+  const rawCount = result.rawTotal || curVariant?.stats.rawCount || 0;
+  const filteredCount = result.filteredBeforeReduce;
+  const eliminatedPct =
+    rawCount > 0 ? Math.max(0, Math.round(((rawCount - filteredCount) / rawCount) * 1000) / 10) : 0;
+
+  const nextStats = {
+    rawCount,
+    filteredCount,
+    eliminatedPct,
+    kapaliCount,
+    cifteCount,
+    bankoCount,
+    appliedFiltersSummary: formatAppliedFiltersSummary(activeProfile, systemMode, nextFilters, {
+      kapali: kapaliCount,
+      cifte: cifteCount,
+      banko: bankoCount
+    })
+  };
+
+  const nextVariants = aiCoupon.variants
+    ? {
+        ...aiCoupon.variants,
+        [activeProfile]: {
+          ...aiCoupon.variants[activeProfile],
+          columns: result.columns,
+          appliedFilters: { ...nextFilters },
+          systemMode,
+          stats: nextStats
+        }
+      }
+    : undefined;
+
+  return {
+    ...aiCoupon,
+    columns: result.columns,
+    appliedFilters: { ...nextFilters },
+    systemMode,
+    stats: nextStats,
+    variants: nextVariants
+  };
+}
+
+function buildVariantForProfile(params: {
+  profile: AiFilterProfile;
+  matches: MatchItem[];
+  evaluated: MatchUncertaintyInfo[];
+  byUncertainty: MatchUncertaintyInfo[];
+  ytChannels: YouTubeChannel[];
+  geminiCoupon?: GeminiCouponData | null;
+  minCols: number;
+  maxCols: number;
+  targetCols: number;
+  strategy: 'balanced' | 'safe' | 'contrarian';
+}): AiCouponVariant {
+  const {
+    profile,
+    matches,
+    evaluated,
+    byUncertainty,
+    ytChannels,
+    geminiCoupon,
+    minCols,
+    maxCols,
+    targetCols,
+    strategy
+  } = params;
+
+  const fixedMode: SystemMode = PROFILE_META[profile].mode;
+
+  // 1) Initial organic pick counts per profile
   const pickCounts = new Map<number, 1 | 2 | 3>();
   byUncertainty.forEach((item) => {
     const topProb = item.top1[1];
     const thirdProb = item.top3[1];
-    if (
-      topProb < 47 ||
-      (item.entropy >= 0.89 && thirdProb >= 15) ||
-      (item.ytSpread === 3 && topProb < 55)
-    ) {
-      pickCounts.set(item.m.id, 3); // Kapalı
-    } else if (topProb < 68 || item.margin < 34 || item.ytSpread >= 2) {
-      pickCounts.set(item.m.id, 2); // Çifte
+
+    if (profile === 'g12' || profile === 'g13') {
+      if (
+        topProb < 49 ||
+        (item.entropy >= 0.87 && thirdProb >= 14) ||
+        (item.ytSpread === 3 && topProb < 56)
+      ) {
+        pickCounts.set(item.m.id, 3);
+      } else if (topProb < 70 || item.margin < 36 || item.ytSpread >= 2) {
+        pickCounts.set(item.m.id, 2);
+      } else {
+        pickCounts.set(item.m.id, 1);
+      }
+    } else if (profile === 'g14' || profile === 'wide') {
+      if (
+        topProb < 44 ||
+        (item.entropy >= 0.91 && thirdProb >= 17) ||
+        (item.ytSpread === 3 && topProb < 52)
+      ) {
+        pickCounts.set(item.m.id, 3);
+      } else if (topProb < 64 || item.margin < 29 || item.ytSpread >= 2) {
+        pickCounts.set(item.m.id, 2);
+      } else {
+        pickCounts.set(item.m.id, 1);
+      }
+    } else if (profile === 'medium') {
+      if (topProb < 40 || (item.entropy >= 0.94 && thirdProb >= 21)) {
+        pickCounts.set(item.m.id, 3);
+      } else if (topProb < 57 || item.margin < 22 || (item.ytSpread === 3 && topProb < 62)) {
+        pickCounts.set(item.m.id, 2);
+      } else {
+        pickCounts.set(item.m.id, 1);
+      }
     } else {
-      pickCounts.set(item.m.id, 1); // Banko
+      if (topProb < 36 && item.entropy >= 0.96 && thirdProb >= 24) {
+        pickCounts.set(item.m.id, 3);
+      } else if (topProb < 50 || item.margin < 15) {
+        pickCounts.set(item.m.id, 2);
+      } else {
+        pickCounts.set(item.m.id, 1);
+      }
     }
   });
 
-  const computeRaw = () =>
-    byUncertainty.reduce((acc, item) => acc * (pickCounts.get(item.m.id) ?? 1), 1);
+  const computeRawFromMap = (map: Map<number, 1 | 2 | 3>) =>
+    byUncertainty.reduce((acc, item) => acc * (map.get(item.m.id) ?? 1), 1);
 
-  // 2) Ensure deep base pool: we WANT wide raw coverage (e.g. 12x..120x targetCols, up to 160,000 raw)
-  // so deep statistical filters actually do meaningful elimination instead of rubber-stamping a tiny base.
-  const minDesiredRaw = Math.max(targetCols * 14, 1500);
-  const maxSafeRaw = 160000;
+  const rawTargets: Record<AiFilterProfile, { min: number; max: number }> = {
+    wide: {
+      min: Math.max(targetCols * 3, 108),
+      max: Math.max(targetCols * 18, 768)
+    },
+    medium: {
+      min: Math.max(Math.round(targetCols * 1.4), 48),
+      max: Math.max(targetCols * 2.5, 81)
+    },
+    focused: {
+      min: Math.max(minCols, Math.round(targetCols * 1.0)),
+      max: Math.max(maxCols * 2, targetCols * 2, 64)
+    },
+    g14: {
+      min: Math.max(targetCols * 4, 144),
+      max: Math.max(targetCols * 28, 1728)
+    },
+    g13: {
+      min: Math.max(targetCols * 12, 384),
+      max: Math.max(targetCols * 110, 6912)
+    },
+    g12: {
+      min: Math.max(targetCols * 24, 960),
+      max: Math.max(targetCols * 240, 13824)
+    }
+  };
 
-  // If organic picks yielded too few raw combinations, promote the next most uncertain Banko -> Çifte or Çifte -> Kapalı
-  while (computeRaw() < minDesiredRaw) {
-    const candidate = [...byUncertainty]
-      .filter((item) => (pickCounts.get(item.m.id) ?? 1) < 3)
-      .sort((a, b) => b.uncertainty - a.uncertainty)[0];
+  const { min: minDesiredRaw, max: maxSafeRaw } = rawTargets[profile];
+
+  if (profile === 'focused') {
+    while (computeRawFromMap(pickCounts) > maxSafeRaw) {
+      const downgrade3 = [...byUncertainty]
+        .reverse()
+        .find((item) => (pickCounts.get(item.m.id) ?? 1) === 3);
+      if (downgrade3) {
+        pickCounts.set(downgrade3.m.id, 2);
+        continue;
+      }
+      const downgrade2 = [...byUncertainty]
+        .reverse()
+        .find((item) => (pickCounts.get(item.m.id) ?? 1) === 2);
+      if (!downgrade2) break;
+      pickCounts.set(downgrade2.m.id, 1);
+    }
+  }
+
+  while (computeRawFromMap(pickCounts) < minDesiredRaw) {
+    const candidate =
+      profile === 'focused'
+        ? [...byUncertainty].find((item) => (pickCounts.get(item.m.id) ?? 1) === 1) ??
+          [...byUncertainty].find((item) => (pickCounts.get(item.m.id) ?? 1) < 3)
+        : [...byUncertainty].find((item) => (pickCounts.get(item.m.id) ?? 1) < 3);
     if (!candidate) break;
     const cur = pickCounts.get(candidate.m.id) ?? 1;
     pickCounts.set(candidate.m.id, (cur + 1) as 2 | 3);
   }
 
-  // If organic picks exploded beyond 160,000 raw combinations, trim only the LEAST uncertain 3->2 or 2->1
-  while (computeRaw() > maxSafeRaw) {
+  while (computeRawFromMap(pickCounts) > maxSafeRaw) {
     const leastUncertain = [...byUncertainty]
       .reverse()
       .find((item) => (pickCounts.get(item.m.id) ?? 1) > 1);
@@ -139,215 +552,550 @@ export function buildAiCoupon(params: AiGenerationParams): AiCouponData {
     pickCounts.set(leastUncertain.m.id, (cur - 1) as 1 | 2);
   }
 
-  const baseSelections: Record<number, PickOption[]> = {};
-  let baseKapali = 0;
-  let baseCifte = 0;
-  let baseBanko = 0;
-
-  byUncertainty.forEach((item) => {
-    const cnt = pickCounts.get(item.m.id) ?? 1;
-    if (cnt === 3) {
-      baseKapali++;
-      baseSelections[item.m.id] = [item.top1[0], item.top2[0], item.top3[0]];
-    } else if (cnt === 2) {
-      baseCifte++;
-      baseSelections[item.m.id] = [item.top1[0], item.top2[0]];
-    } else {
-      baseBanko++;
-      baseSelections[item.m.id] = [item.top1[0]];
-    }
-  });
-
-  // 3) Build deep, probability-calibrated multi-layer filters
+  // 2) Initial transparent, draw-safe filter bounds calibrated on the actual selections
   const baseFilters = createDefaultFilters(matches);
   const trCount = matches.filter((m) => m.league === 'TR').length;
   const euCount = matches.filter((m) => m.league === 'EU').length;
-
-  // Compute expected counts across the 15 matches given blended probabilities
-  let expSurp = 0;
-  let expDraw = 0;
-  let expHome = 0;
-  let expAway = 0;
-
-  evaluated.forEach((item) => {
-    const w = getBlendedWeights(item.m, ytChannels).weights;
-    const tot = Math.max(1, w['1'] + w.X + w['2']);
-    const p1 = w['1'] / tot;
-    const pX = w.X / tot;
-    const p2 = w['2'] / tot;
-    const fav = Object.entries(item.m.pct).sort((a, b) => b[1] - a[1])[0][0] as PickOption;
-    const pFav = fav === '1' ? p1 : fav === 'X' ? pX : p2;
-    expSurp += 1 - pFav;
-    expDraw += pX;
-    expHome += p1;
-    expAway += p2;
-  });
-
-  // Top 6 most uncertain matches form the AI's "Sürpriz Kümesi" (customGroupIds)
   const uncertainCluster = new Set(byUncertainty.slice(0, 6).map((x) => x.m.id));
-  const clusterMultiCount = byUncertainty
-    .slice(0, 6)
-    .filter((x) => (pickCounts.get(x.m.id) ?? 1) >= 2).length;
 
-  const shift = strategy === 'safe' ? -1 : strategy === 'contrarian' ? 1.5 : 0;
-  const surpMin = Math.max(1, Math.round(expSurp - 1.5 + shift));
-  const surpMax = Math.min(13, Math.max(surpMin + 2, Math.round(expSurp + 1.5 + shift)));
-  const drawMin = Math.max(1, Math.round(expDraw - 1.3 + (strategy === 'contrarian' ? 0.5 : 0)));
-  const drawMax = Math.min(8, Math.max(drawMin + 1, Math.round(expDraw + 1.2)));
-  const upsetMin = strategy === 'contrarian' ? 1 : 0;
-  const upsetMax = strategy === 'safe' ? 2 : strategy === 'contrarian' ? 5 : 3;
+  let currentCounts = new Map(pickCounts);
+  let selections = buildSelectionsFromCounts(byUncertainty, currentCounts);
+  const cond = computeSelectionConditionals(matches, selections, ytChannels, geminiCoupon);
 
-  const homeMin = Math.max(2, Math.round(expHome - 2.5));
-  const homeMax = Math.min(13, Math.max(homeMin + 3, Math.round(expHome + 2.5)));
-  const awayMin = Math.max(1, Math.round(expAway - 2.2));
-  const awayMax = Math.min(11, Math.max(awayMin + 3, Math.round(expAway + 2.2)));
+  const buildInitialFiltersForProfile = (): FilterConfig => {
+    const drawCapDefault = strategy === 'safe' ? 2 : strategy === 'balanced' ? 3 : 4;
+    const surpShift = strategy === 'safe' ? -1 : strategy === 'contrarian' ? 1 : 0;
 
-  const customMin = Math.min(clusterMultiCount, strategy === 'safe' ? 1 : 2);
-  const customMax = Math.min(6, Math.max(customMin + 2, 5));
+    if (profile === 'focused') {
+      return {
+        ...baseFilters,
+        totalSurpMin: 0,
+        totalSurpMax: Math.min(15, Math.max(3, cond.possibleSurp)),
+        drawMin: 0,
+        drawMax: Math.min(Math.max(1, cond.possibleDraw), strategy === 'contrarian' ? 5 : 4),
+        upsetMin: 0,
+        upsetMax: Math.min(15, Math.max(3, cond.possibleUpset)),
+        homeMin: 0,
+        homeMax: 15,
+        awayMin: 0,
+        awayMax: 15,
+        trSurpMin: 0,
+        trSurpMax: trCount,
+        trDrawMin: 0,
+        trDrawMax: trCount,
+        euSurpMin: 0,
+        euSurpMax: euCount,
+        euDrawMin: 0,
+        euDrawMax: euCount,
+        maxSeq1: 5,
+        maxSeqX: 2,
+        maxSeq2: 4,
+        seqExcludeBanko: true,
+        customMin: 0,
+        customMax: 15
+      };
+    }
 
-  const strictFilters: FilterConfig = {
-    ...baseFilters,
-    totalSurpMin: surpMin,
-    totalSurpMax: surpMax,
-    drawMin,
-    drawMax,
-    upsetMin,
-    upsetMax,
-    homeMin,
-    homeMax,
-    awayMin,
-    awayMax,
-    trSurpMin: trCount >= 4 ? 1 : 0,
-    trSurpMax: trCount,
-    trDrawMin: 0,
-    trDrawMax: Math.max(0, Math.min(trCount, drawMax)),
-    euSurpMin: euCount >= 6 ? Math.max(1, Math.round(surpMin * (euCount / 15) - 1)) : 0,
-    euSurpMax: euCount,
-    euDrawMin: 0,
-    euDrawMax: Math.max(0, Math.min(euCount, drawMax)),
-    maxSeq1: strategy === 'safe' ? 4 : 3,
-    maxSeqX: 2,
-    maxSeq2: 3,
-    seqExcludeBanko: true,
-    customMin,
-    customMax
+    const totalSurpMin =
+      strategy === 'contrarian'
+        ? Math.min(Math.max(0, cond.possibleSurp - 2), Math.max(1, Math.floor(cond.selExpSurp)))
+        : strategy === 'balanced' && cond.possibleSurp >= 4
+          ? 1
+          : 0;
+    const totalSurpMax = Math.min(
+      cond.possibleSurp,
+      Math.max(totalSurpMin + 2, Math.round(cond.selExpSurp + 2.2 + surpShift))
+    );
+
+    const drawMin =
+      strategy === 'contrarian' && cond.possibleDraw >= 3 ? 1 : 0;
+    const drawMax = Math.max(
+      drawMin + 1,
+      Math.min(cond.possibleDraw || 1, Math.max(drawCapDefault, Math.round(cond.selExpDraw + 0.8)))
+    );
+
+    const upsetMin = 0;
+    // Always keep upsetMax generous relative to totalSurpMax so non-draw upsets are NOT forced into X
+    const upsetMax = Math.min(
+      Math.max(2, cond.possibleUpset),
+      Math.max(strategy === 'safe' ? 3 : 4, totalSurpMax)
+    );
+
+    const homeMin = Math.max(0, Math.floor(cond.selExpHome - 3));
+    const homeMax = Math.min(15, Math.max(homeMin + 3, Math.ceil(cond.selExpHome + 3)));
+    const awayMin = Math.max(0, Math.floor(cond.selExpAway - 3));
+    const awayMax = Math.min(15, Math.max(awayMin + 3, Math.ceil(cond.selExpAway + 3)));
+
+    // Keep hidden league/custom bounds open so user-facing filter edits work directly and never hit hidden floors
+    return {
+      ...baseFilters,
+      totalSurpMin,
+      totalSurpMax: Math.max(totalSurpMin, totalSurpMax),
+      drawMin,
+      drawMax,
+      upsetMin,
+      upsetMax,
+      homeMin,
+      homeMax,
+      awayMin,
+      awayMax,
+      trSurpMin: 0,
+      trSurpMax: trCount,
+      trDrawMin: 0,
+      trDrawMax: trCount,
+      euSurpMin: 0,
+      euSurpMax: euCount,
+      euDrawMin: 0,
+      euDrawMax: euCount,
+      maxSeq1: strategy === 'safe' ? 5 : 4,
+      maxSeqX: 2,
+      maxSeq2: strategy === 'safe' ? 4 : 3,
+      seqExcludeBanko: true,
+      customMin: 0,
+      customMax: 15
+    };
   };
 
-  // Run deep filtering; if too tight (< minCols), step-relax gradually
-  let activeFilters = { ...strictFilters };
-  let result = generateFilteredColumns({
-    matches,
-    selections: baseSelections,
-    filters: activeFilters,
-    customBanko: {},
-    customGroupIds: uncertainCluster,
-    systemMode: 'exact' as SystemMode,
-    ytChannels
-  });
+  let activeFilters = buildInitialFiltersForProfile();
 
-  if (result.columns.length < minCols) {
-    // Relaxation Step 1: Widen custom cluster & streak bounds
-    activeFilters = {
-      ...activeFilters,
-      customMin: Math.max(0, customMin - 1),
-      customMax: 6,
-      maxSeq1: 5,
-      maxSeqX: 3,
-      maxSeq2: 4,
-      homeMin: Math.max(0, homeMin - 2),
-      homeMax: Math.min(15, homeMax + 2),
-      awayMin: Math.max(0, awayMin - 2),
-      awayMax: Math.min(15, awayMax + 2)
-    };
-    result = generateFilteredColumns({
+  const runEval = (
+    sel: Record<number, PickOption[]>,
+    flt: FilterConfig
+  ): { res: GenerationResult; fit: number } => {
+    const res = generateFilteredColumns({
       matches,
-      selections: baseSelections,
-      filters: activeFilters,
+      selections: sel,
+      filters: flt,
       customBanko: {},
       customGroupIds: uncertainCluster,
-      systemMode: 'exact',
-      ytChannels
+      systemMode: fixedMode,
+      ytChannels,
+      geminiCoupon
     });
-  }
+    const qual = evaluateColumnsDistributionQuality(matches, sel, res.columns, evaluated, strategy);
+    const fit = scoreBudgetFit(
+      res.columns.length,
+      minCols,
+      maxCols,
+      targetCols,
+      res.rawTotal,
+      qual.qualityPenalty
+    );
+    return { res, fit };
+  };
 
-  if (result.columns.length < minCols) {
-    // Relaxation Step 2: Widen surprise / draw / upset bands by +-2
+  let evaluatedRun = runEval(selections, activeFilters);
+  let result = evaluatedRun.res;
+  let currentFit = evaluatedRun.fit;
+
+  // Guarantee non-empty filtered pool if initial filter was too tight
+  if (result.filteredBeforeReduce === 0 || result.columns.length === 0) {
     activeFilters = {
       ...activeFilters,
-      totalSurpMin: Math.max(0, activeFilters.totalSurpMin - 2),
-      totalSurpMax: Math.min(15, activeFilters.totalSurpMax + 2),
-      drawMin: Math.max(0, activeFilters.drawMin - 1),
-      drawMax: Math.min(15, activeFilters.drawMax + 2),
+      totalSurpMin: 0,
+      totalSurpMax: 15,
+      drawMin: 0,
+      drawMax: 15,
       upsetMin: 0,
-      upsetMax: Math.min(15, activeFilters.upsetMax + 2),
-      trSurpMin: 0,
-      euSurpMin: 0
+      upsetMax: 15,
+      homeMin: 0,
+      homeMax: 15,
+      awayMin: 0,
+      awayMax: 15,
+      maxSeq1: 6,
+      maxSeqX: 3,
+      maxSeq2: 5,
+      customMin: 0,
+      customMax: 15
     };
-    result = generateFilteredColumns({
-      matches,
-      selections: baseSelections,
-      filters: activeFilters,
-      customBanko: {},
-      customGroupIds: uncertainCluster,
-      systemMode: 'exact',
-      ytChannels
-    });
+    evaluatedRun = runEval(selections, activeFilters);
+    result = evaluatedRun.res;
+    currentFit = evaluatedRun.fit;
   }
 
-  const rawCount = result.rawTotal || computeRaw();
-  const filteredCount = result.filteredBeforeReduce;
+  let bestState = {
+    counts: new Map(currentCounts),
+    selections,
+    filters: activeFilters,
+    result,
+    fit: currentFit
+  };
 
-  // 4) Budget fitting: if filtered pool > maxCols, combine top probability core with diverse spread
-  let finalCols: PickOption[][];
-  if (result.columns.length > maxCols) {
-    // Take top high-probability columns while preserving diversity across the filtered pool
-    const topHalfCount = Math.ceil(targetCols * 0.7);
-    const diverseCount = targetCols - topHalfCount;
-    const picked = result.columns.slice(0, topHalfCount);
-    if (diverseCount > 0 && result.columns.length > topHalfCount) {
-      const rest = result.columns.slice(topHalfCount, Math.min(result.columns.length, targetCols * 6));
-      const step = Math.max(1, Math.floor(rest.length / diverseCount));
-      for (let idx = 0; idx < rest.length && picked.length < targetCols; idx += step) {
-        picked.push(rest[idx]);
+  // Multi-step budget + quality calibration loop:
+  // Strictly avoids raising totalSurpMin / drawMin / customMin when tightening,
+  // prioritizing drawMax / extreme surprise upper bounds / pick reductions that keep ideal favorites dominant.
+  const MAX_STEPS = 24;
+  for (let step = 0; step < MAX_STEPS; step++) {
+    const curCols = result.columns.length;
+    const curQual = evaluateColumnsDistributionQuality(
+      matches,
+      selections,
+      result.columns,
+      evaluated,
+      strategy
+    );
+    const inBudget = curCols >= minCols && curCols <= maxCols;
+    if (inBudget && curQual.dominanceViolations === 0 && curQual.qualityPenalty < 1.0) {
+      break;
+    }
+
+    type CandidateMove = {
+      counts: Map<number, 1 | 2 | 3>;
+      selections: Record<number, PickOption[]>;
+      filters: FilterConfig;
+      res: GenerationResult;
+      fit: number;
+    };
+
+    const moves: CandidateMove[] = [];
+    const tryMove = (flt: FilterConfig, nextMap: Map<number, 1 | 2 | 3>) => {
+      const sel =
+        nextMap === currentCounts ? selections : buildSelectionsFromCounts(byUncertainty, nextMap);
+      const { res, fit } = runEval(sel, flt);
+      if (res.columns.length === 0) return;
+      moves.push({
+        counts: nextMap,
+        selections: sel,
+        filters: flt,
+        res,
+        fit
+      });
+    };
+
+    if (curCols > maxCols || (inBudget && curQual.qualityPenalty >= 1.0)) {
+      // Measure actual maxima in surviving columns so tightening steps always target active bounds (no no-ops)
+      let actMaxSurp = 0;
+      let actMaxDraw = 0;
+      let actMaxUpset = 0;
+      let actMaxHome = 0;
+      let actMaxAway = 0;
+      for (const col of result.columns) {
+        let s = 0;
+        let d = 0;
+        let u = 0;
+        let h = 0;
+        let a = 0;
+        for (let i = 0; i < matches.length; i++) {
+          const o = col[i];
+          const fav = getDefaultFavorite(matches[i]);
+          if (o !== fav) s++;
+          if (o === 'X') d++;
+          if (o !== 'X' && o !== fav) u++;
+          if (o === '1') h++;
+          if (o === '2') a++;
+        }
+        if (s > actMaxSurp) actMaxSurp = s;
+        if (d > actMaxDraw) actMaxDraw = d;
+        if (u > actMaxUpset) actMaxUpset = u;
+        if (h > actMaxHome) actMaxHome = h;
+        if (a > actMaxAway) actMaxAway = a;
+      }
+
+      // Protect headroom for every match where 1 or 2 is the public/ideal favorite
+      let minSafeHomeCap = 2;
+      let minSafeAwayCap = 2;
+      for (const m of matches) {
+        const sel = selections[m.id] ?? [];
+        const fav = getDefaultFavorite(m);
+        if (sel.includes('1') && (sel.length === 1 || fav === '1')) minSafeHomeCap++;
+        if (sel.includes('2') && (sel.length === 1 || fav === '2')) minSafeAwayCap++;
+      }
+
+      // Tighten excessive draws (> 2) and non-favorite surprises first, keeping ideal favorites unharmed
+      const minDrawCap = strategy === 'contrarian' ? 3 : 2;
+      const nextDrawMax = Math.min(activeFilters.drawMax - 1, Math.max(0, actMaxDraw - 1));
+      if (nextDrawMax >= Math.max(activeFilters.drawMin, minDrawCap) && nextDrawMax < activeFilters.drawMax) {
+        tryMove({ ...activeFilters, drawMax: nextDrawMax }, currentCounts);
+      }
+      const nextUpsetMax = Math.min(activeFilters.upsetMax - 1, Math.max(0, actMaxUpset - 1));
+      if (nextUpsetMax >= Math.max(activeFilters.upsetMin + 1, 1) && nextUpsetMax < activeFilters.upsetMax) {
+        tryMove({ ...activeFilters, upsetMax: nextUpsetMax }, currentCounts);
+      }
+      const nextSurpMax = Math.min(activeFilters.totalSurpMax - 1, Math.max(0, actMaxSurp - 1));
+      if (nextSurpMax >= Math.max(activeFilters.totalSurpMin + 1, 2) && nextSurpMax < activeFilters.totalSurpMax) {
+        tryMove({ ...activeFilters, totalSurpMax: nextSurpMax }, currentCounts);
+      }
+      if (activeFilters.maxSeqX > 1) {
+        tryMove({ ...activeFilters, maxSeqX: activeFilters.maxSeqX - 1 }, currentCounts);
+      }
+      const nextHomeMax = Math.min(activeFilters.homeMax - 1, Math.max(0, actMaxHome - 1));
+      if (nextHomeMax >= Math.max(activeFilters.homeMin + 2, minSafeHomeCap) && nextHomeMax < activeFilters.homeMax) {
+        tryMove({ ...activeFilters, homeMax: nextHomeMax }, currentCounts);
+      }
+      const nextAwayMax = Math.min(activeFilters.awayMax - 1, Math.max(0, actMaxAway - 1));
+      if (nextAwayMax >= Math.max(activeFilters.awayMin + 2, minSafeAwayCap) && nextAwayMax < activeFilters.awayMax) {
+        tryMove({ ...activeFilters, awayMax: nextAwayMax }, currentCounts);
+      }
+      if (activeFilters.maxSeq1 > 4) {
+        tryMove({ ...activeFilters, maxSeq1: activeFilters.maxSeq1 - 1 }, currentCounts);
+      }
+      if (activeFilters.maxSeq2 > 3) {
+        tryMove({ ...activeFilters, maxSeq2: activeFilters.maxSeq2 - 1 }, currentCounts);
+      }
+      // Fallback: only allow drawMax = 1 if still over budget
+      if (curCols > maxCols && activeFilters.drawMax > Math.max(activeFilters.drawMin, 1)) {
+        tryMove({ ...activeFilters, drawMax: activeFilters.drawMax - 1 }, currentCounts);
+      }
+
+      // If over maxCols, also evaluate stepping down the least uncertain multi-pick match
+      // (for 'wide', give filter-based trimming 4 steps first so wide keeps broader 1/X/2 coverage than medium)
+      if (curCols > maxCols && (profile !== 'wide' || step >= 4 || moves.length === 0)) {
+        const leastUncertain = [...byUncertainty]
+          .reverse()
+          .find((item) => (currentCounts.get(item.m.id) ?? 1) > 1);
+        if (leastUncertain) {
+          const nextMap = new Map(currentCounts);
+          const cur = nextMap.get(leastUncertain.m.id) ?? 2;
+          nextMap.set(leastUncertain.m.id, (cur - 1) as 1 | 2);
+          tryMove(activeFilters, nextMap);
+        }
+      }
+
+      moves.sort((a, b) => a.fit - b.fit);
+      const bestMove = moves[0];
+      if (!bestMove) break;
+
+      if (bestMove.fit < currentFit - 0.01) {
+        currentCounts = bestMove.counts;
+        selections = bestMove.selections;
+        activeFilters = bestMove.filters;
+        result = bestMove.res;
+        currentFit = bestMove.fit;
+      } else if (curCols > maxCols) {
+        const belowMax = moves.filter((m) => m.res.columns.length <= maxCols);
+        if (belowMax.length > 0) {
+          belowMax.sort((a, b) => a.fit - b.fit);
+          const jump = belowMax[0];
+          currentCounts = jump.counts;
+          selections = jump.selections;
+          activeFilters = jump.filters;
+          result = jump.res;
+          currentFit = jump.fit;
+        } else {
+          break;
+        }
+      } else {
+        break;
+      }
+    } else {
+      // curCols < minCols: relax tight bounds or promote an uncertain match
+      if (activeFilters.totalSurpMax < 15) {
+        tryMove({ ...activeFilters, totalSurpMax: activeFilters.totalSurpMax + 1 }, currentCounts);
+      }
+      if (activeFilters.totalSurpMin > 0) {
+        tryMove({ ...activeFilters, totalSurpMin: activeFilters.totalSurpMin - 1 }, currentCounts);
+      }
+      if (activeFilters.drawMax < (strategy === 'contrarian' ? 6 : 4)) {
+        tryMove({ ...activeFilters, drawMax: activeFilters.drawMax + 1 }, currentCounts);
+      }
+      if (activeFilters.drawMin > 0) {
+        tryMove({ ...activeFilters, drawMin: activeFilters.drawMin - 1 }, currentCounts);
+      }
+      if (activeFilters.upsetMax < 10) {
+        tryMove({ ...activeFilters, upsetMax: activeFilters.upsetMax + 1 }, currentCounts);
+      }
+      if (activeFilters.maxSeq1 < 6) {
+        tryMove({ ...activeFilters, maxSeq1: activeFilters.maxSeq1 + 1 }, currentCounts);
+      }
+      if (activeFilters.maxSeqX < 3) {
+        tryMove({ ...activeFilters, maxSeqX: activeFilters.maxSeqX + 1 }, currentCounts);
+      }
+      if (activeFilters.maxSeq2 < 5) {
+        tryMove({ ...activeFilters, maxSeq2: activeFilters.maxSeq2 + 1 }, currentCounts);
+      }
+      if (activeFilters.homeMax < 15 || activeFilters.homeMin > 0) {
+        tryMove(
+          {
+            ...activeFilters,
+            homeMin: Math.max(0, activeFilters.homeMin - 1),
+            homeMax: Math.min(15, activeFilters.homeMax + 1)
+          },
+          currentCounts
+        );
+      }
+      if (activeFilters.awayMax < 15 || activeFilters.awayMin > 0) {
+        tryMove(
+          {
+            ...activeFilters,
+            awayMin: Math.max(0, activeFilters.awayMin - 1),
+            awayMax: Math.min(15, activeFilters.awayMax + 1)
+          },
+          currentCounts
+        );
+      }
+
+      const promote =
+        profile === 'focused'
+          ? [...byUncertainty].find((item) => (currentCounts.get(item.m.id) ?? 1) === 1) ??
+            [...byUncertainty].find((item) => (currentCounts.get(item.m.id) ?? 1) < 3)
+          : [...byUncertainty].find((item) => (currentCounts.get(item.m.id) ?? 1) < 3);
+
+      if (promote) {
+        const nextMap = new Map(currentCounts);
+        const cur = nextMap.get(promote.m.id) ?? 1;
+        nextMap.set(promote.m.id, (cur + 1) as 2 | 3);
+        tryMove(activeFilters, nextMap);
+      }
+
+      moves.sort((a, b) => a.fit - b.fit);
+      const bestMove = moves[0];
+      if (!bestMove) break;
+
+      if (bestMove.fit < currentFit) {
+        currentCounts = bestMove.counts;
+        selections = bestMove.selections;
+        activeFilters = bestMove.filters;
+        result = bestMove.res;
+        currentFit = bestMove.fit;
+      } else {
+        const aboveMin = moves.filter((m) => m.res.columns.length >= minCols);
+        if (aboveMin.length > 0) {
+          aboveMin.sort((a, b) => a.fit - b.fit);
+          const lift = aboveMin[0];
+          currentCounts = lift.counts;
+          selections = lift.selections;
+          activeFilters = lift.filters;
+          result = lift.res;
+          currentFit = lift.fit;
+        } else {
+          break;
+        }
       }
     }
-    finalCols = picked.slice(0, targetCols);
-  } else {
-    finalCols = result.columns;
+
+    if (currentFit < bestState.fit) {
+      bestState = {
+        counts: new Map(currentCounts),
+        selections,
+        filters: activeFilters,
+        result,
+        fit: currentFit
+      };
+    }
   }
 
-  // Derive actual match picks represented in finalCols
-  const actualSelections: Record<number, PickOption[]> = {};
-  matches.forEach((m, i) => {
-    const used = new Set<PickOption>();
-    finalCols.forEach((col) => used.add(col[i]));
-    actualSelections[m.id] = (['1', 'X', '2'] as PickOption[]).filter((o) => used.has(o));
-    if (actualSelections[m.id].length === 0) {
-      actualSelections[m.id] = baseSelections[m.id];
-    }
-  });
+  selections = bestState.selections;
+  activeFilters = bestState.filters;
+  result = bestState.result;
+
+  const finalCols = result.columns;
+  const rawCount = result.rawTotal || computeRawFromMap(bestState.counts);
+  const filteredCount = result.filteredBeforeReduce;
+
+  const finalKapali = matches.filter((m) => selections[m.id]?.length === 3).length;
+  const finalCifte = matches.filter((m) => selections[m.id]?.length === 2).length;
+  const finalBanko = matches.filter((m) => selections[m.id]?.length === 1).length;
 
   const eliminatedPct =
     rawCount > 0 ? Math.max(0, Math.round(((rawCount - filteredCount) / rawCount) * 1000) / 10) : 0;
 
-  const appliedFiltersSummary = `Taban: ${baseKapali}K · ${baseCifte}Ç · ${baseBanko}B | Sürpriz ${activeFilters.totalSurpMin}–${activeFilters.totalSurpMax} · Beraberlik ${activeFilters.drawMin}–${activeFilters.drawMax} · Ters ${activeFilters.upsetMin}–${activeFilters.upsetMax} · Belirsiz Küme ≥${activeFilters.customMin}S · Ardışık (1≤${activeFilters.maxSeq1}, X≤${activeFilters.maxSeqX}, 2≤${activeFilters.maxSeq2})`;
+  const appliedFiltersSummary = formatAppliedFiltersSummary(profile, fixedMode, activeFilters, {
+    kapali: finalKapali,
+    cifte: finalCifte,
+    banko: finalBanko
+  });
 
   return {
-    selections: actualSelections,
+    profile,
+    title: PROFILE_META[profile].title,
+    subtitle: PROFILE_META[profile].subtitle,
+    selections,
     columns: finalCols,
-    unitPrice: safeUnit,
-    minTL,
-    maxTL,
-    strategy,
-    generatedAtISO: new Date().toISOString(),
+    appliedFilters: { ...activeFilters },
+    systemMode: fixedMode,
+    customGroupIds: Array.from(uncertainCluster),
     stats: {
       rawCount,
       filteredCount,
       eliminatedPct,
-      kapaliCount: baseKapali,
-      cifteCount: baseCifte,
-      bankoCount: baseBanko,
+      kapaliCount: finalKapali,
+      cifteCount: finalCifte,
+      bankoCount: finalBanko,
       appliedFiltersSummary
     }
+  };
+}
+
+export function selectAiProfile(
+  data: AiCouponData,
+  profile: AiFilterProfile
+): AiCouponData {
+  const chosen = data.variants?.[profile];
+  if (!chosen) return { ...data, activeProfile: profile };
+  return {
+    ...data,
+    activeProfile: profile,
+    selections: chosen.selections,
+    columns: chosen.columns,
+    appliedFilters: chosen.appliedFilters,
+    systemMode: chosen.systemMode,
+    customGroupIds: chosen.customGroupIds,
+    stats: chosen.stats
+  };
+}
+
+/**
+ * Generates 6 distinct AI coupon options:
+ * - 3 pure-filter options (wide / medium / focused) using ONLY 'exact' (no guarantee reduction)
+ * - 3 separate guarantee-system options (g14 / g13 / g12) calibrated strictly inside [minTL, maxTL]
+ */
+export function buildAiCoupon(params: AiGenerationParams): AiCouponData {
+  const {
+    matches,
+    ytChannels,
+    geminiCoupon,
+    unitPrice,
+    minTL,
+    maxTL,
+    strategy,
+    preferredProfile = 'wide'
+  } = params;
+
+  const safeUnit = Math.max(1, unitPrice);
+  const minCols = Math.max(1, Math.floor(minTL / safeUnit));
+  const maxCols = Math.max(minCols, Math.floor(maxTL / safeUnit));
+  const targetCols = Math.round((minCols + maxCols) / 2);
+
+  const evaluated = evaluateMatchUncertainties(matches, ytChannels, geminiCoupon, strategy);
+  const byUncertainty = [...evaluated].sort((a, b) => b.uncertainty - a.uncertainty);
+
+  const make = (profile: AiFilterProfile) =>
+    buildVariantForProfile({
+      profile,
+      matches,
+      evaluated,
+      byUncertainty,
+      ytChannels,
+      geminiCoupon,
+      minCols,
+      maxCols,
+      targetCols,
+      strategy
+    });
+
+  const variants: Record<AiFilterProfile, AiCouponVariant> = {
+    wide: make('wide'),
+    medium: make('medium'),
+    focused: make('focused'),
+    g14: make('g14'),
+    g13: make('g13'),
+    g12: make('g12')
+  };
+  const active = variants[preferredProfile] ?? variants.wide;
+
+  return {
+    selections: active.selections,
+    columns: active.columns,
+    unitPrice: safeUnit,
+    minTL,
+    maxTL,
+    strategy,
+    activeProfile: active.profile,
+    variants,
+    appliedFilters: active.appliedFilters,
+    systemMode: active.systemMode,
+    customGroupIds: active.customGroupIds,
+    generatedAtISO: new Date().toISOString(),
+    stats: active.stats
   };
 }

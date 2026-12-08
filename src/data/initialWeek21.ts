@@ -364,7 +364,8 @@ export function createDefaultFilters(matches: MatchItem[]): FilterConfig {
     maxSeq2: 3,
     seqExcludeBanko: true,
     customMin: 0,
-    customMax: matches.length
+    customMax: matches.length,
+    excludePlayedColumns: false
   };
 }
 
