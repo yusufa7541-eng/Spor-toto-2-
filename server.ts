@@ -1,23 +1,32 @@
 import 'dotenv/config';
+import crypto from 'crypto';
 import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
+import { fetchFromSportotobul } from './server/bulletinScraper.ts';
+import {
+  claimInitialPin,
+  getStoredPinHash,
+  loadKvCache,
+  loadSyncedState,
+  saveKvCache,
+  saveSyncedState
+} from './server/db.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const UPSTREAM_STATE_URL = 'https://spor-toto-pq4n.onrender.com/api/state';
 const CACHE_DIR = path.join(__dirname, '.cache');
 const CACHE_FILE = path.join(CACHE_DIR, 'auto-sync-cache.json');
 
-const GEMINI_MODEL = 'gemini-3.5-flash-lite';
-const GEMINI_MAX_OUTPUT_TOKENS = 2048;
+const GEMINI_MODEL = (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim();
+const GEMINI_MAX_OUTPUT_TOKENS = 8192;
 
 const BULLETIN_TTL_MS = 15 * 60 * 1000; // 15 minutes (percentages, live scores, YT)
 const INTEL_TTL_MS = 4 * 60 * 60 * 1000; // 4 hours (multi-source cache)
-const GEMINI_COUPON_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours (preserve daily Gemini search quota)
+const GEMINI_COUPON_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days (1 full matchweek, 0 extra quota on reuse)
 const GEMINI_SQUAD_TTL_MS = 6 * 60 * 60 * 1000; // 6 hours (reuse Gemini squad scan per matchweek)
 const MIN_PLAYER_APPEARANCES = 5;
 const INTEL_CACHE_VERSION = 5;
@@ -67,6 +76,7 @@ interface CachedGeminiMatchItem {
 interface CachedGeminiWeek {
   searchDateLabel: string;
   fixtureSignature?: string;
+  researchMode?: 'external-search' | 'manual';
   weekTitle: string;
   strategySummary: string;
   generatedAtISO: string;
@@ -114,7 +124,7 @@ let geminiSearchQuotaCooldownUntil = 0;
 let lastSeenGeminiKey = '';
 
 function getActiveGeminiApiKey(): string {
-  const key = (process.env.VITE_GEMINI_API_KEY_BACKUP || '').trim();
+  const key = (process.env.GEMINI_API_KEY || '').trim();
   if (key !== lastSeenGeminiKey) {
     lastSeenGeminiKey = key;
     geminiQuotaCooldownUntil = 0;
@@ -167,6 +177,8 @@ let inFlightLiveScores: Promise<{
   updatedAtISO: string;
 }> | null = null;
 
+let cacheHydratedPromise: Promise<void> | null = null;
+
 function loadCacheFromDisk() {
   try {
     if (fs.existsSync(CACHE_FILE)) {
@@ -182,7 +194,43 @@ function loadCacheFromDisk() {
   }
 }
 
-function saveCacheToDisk() {
+async function ensureCacheHydrated(): Promise<void> {
+  if (!cacheHydratedPromise) {
+    cacheHydratedPromise = (async () => {
+      try {
+        const [dbBulletin, dbIntel, dbGemini] = await Promise.all([
+          loadKvCache<Record<string, unknown>>('bulletin'),
+          loadKvCache<AutoCacheState['intel']>('intel'),
+          loadKvCache<CachedGeminiWeek>('gemini_week')
+        ]);
+        if (dbBulletin?.payload && dbBulletin.fetchedAt > cacheState.bulletin.fetchedAt) {
+          cacheState.bulletin = {
+            data: dbBulletin.payload,
+            fetchedAt: dbBulletin.fetchedAt
+          };
+        }
+        if (
+          dbIntel?.payload &&
+          dbIntel.payload.version === INTEL_CACHE_VERSION &&
+          dbIntel.fetchedAt > cacheState.intel.fetchedAt
+        ) {
+          cacheState.intel = dbIntel.payload;
+        }
+        if (
+          dbGemini?.payload &&
+          dbGemini.fetchedAt > (cacheState.geminiWeek?.fetchedAt ?? 0)
+        ) {
+          cacheState.geminiWeek = dbGemini.payload;
+        }
+      } catch {
+        // keep disk/memory cache on transient errors
+      }
+    })();
+  }
+  return cacheHydratedPromise;
+}
+
+function saveCacheToDisk(changedKey?: 'bulletin' | 'intel' | 'gemini_week') {
   try {
     if (!fs.existsSync(CACHE_DIR)) {
       fs.mkdirSync(CACHE_DIR, { recursive: true });
@@ -190,6 +238,13 @@ function saveCacheToDisk() {
     fs.writeFileSync(CACHE_FILE, JSON.stringify(cacheState), 'utf-8');
   } catch {
     // ignore read-only disk
+  }
+  if (changedKey === 'bulletin' && cacheState.bulletin.data) {
+    void saveKvCache('bulletin', cacheState.bulletin.data, cacheState.bulletin.fetchedAt);
+  } else if (changedKey === 'intel' && cacheState.intel.items.length > 0) {
+    void saveKvCache('intel', cacheState.intel, cacheState.intel.fetchedAt);
+  } else if (changedKey === 'gemini_week' && cacheState.geminiWeek) {
+    void saveKvCache('gemini_week', cacheState.geminiWeek, cacheState.geminiWeek.fetchedAt);
   }
 }
 
@@ -268,11 +323,14 @@ function teamMatchScore(target: string, candidate: string): number {
     sivasspor: ['net global sivasspor', 'ems yapi sivasspor'],
     bodrum: ['bodrum fk', 'bodrumspor'],
     karagumruk: ['fatih karagumruk'],
-    genclerbirligi: ['genclerbirligi sk'],
+    genclerbirligi: ['genclerbirligi sk', 'natura dunyasi genclerbirligi'],
     ankaragucu: ['mke ankaragucu'],
-    pendikspor: ['siltaş yapi pendikspor'],
+    pendikspor: ['siltas yapi pendikspor', 'siltaş yapi pendikspor'],
     kocaelispor: ['kocaelispor'],
-    amed: ['amedspor', 'amed sk'],
+    amed: ['amedspor', 'amed sk', 'amed sportif faaliyetler'],
+    corum: ['corum fk', 'arca corum fk', 'corumspor'],
+    erzurumspor: ['erzurumspor fk', 'buyuksehir belediye erzurumspor'],
+    marseille: ['marsilya', 'olympique marseille', 'olympique de marseille'],
     lask: ['lask linz'],
     'bodo glimt': ['bodo', 'bodoe glimt'],
     'fc kobenhavn': ['copenhagen', 'kobenhavn', 'fc copenhagen'],
@@ -1552,7 +1610,7 @@ async function collectMultiSourceIntel(
         items: baseItems,
         provider: 'multi-source',
         warning:
-          'VITE_GEMINI_API_KEY_BACKUP tanımlı olmadığı için çapraz doğrulanmış çoklu kaynak kullanıldı. Gemini taraması için AI Studio Settings > Secrets bölümünden VITE_GEMINI_API_KEY_BACKUP ekleyin.'
+          'GEMINI_API_KEY tanımlı olmadığı için çapraz doğrulanmış çoklu kaynak kullanıldı. Gemini taraması için sunucu ortamına GEMINI_API_KEY ekleyin.'
       };
     }
     return { items: baseItems, provider: 'multi-source' };
@@ -1617,9 +1675,9 @@ async function collectMultiSourceIntel(
     const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
     const warning =
       msg.includes('429') || msg.includes('quota') || msg.includes('resource_exhausted')
-        ? 'Gemini API kota sınırına takıldığı için kadrolar çapraz doğrulanmış çoklu kaynaktan getirildi. Daha yüksek kota için Settings > Secrets üzerinden VITE_GEMINI_API_KEY_BACKUP anahtarınızı güncelleyebilirsiniz.'
+        ? 'Gemini API kota sınırına takıldığı için kadrolar çapraz doğrulanmış çoklu kaynaktan getirildi. Daha yüksek kota için sunucu ortamındaki GEMINI_API_KEY anahtarınızı güncelleyebilirsiniz.'
         : msg.includes('401') || msg.includes('403') || msg.includes('api key')
-          ? 'VITE_GEMINI_API_KEY_BACKUP anahtarı geçersiz/yetkisiz olduğu için çapraz doğrulanmış çoklu kaynak kullanıldı (Settings > Secrets bölümünü kontrol edin).'
+          ? 'GEMINI_API_KEY anahtarı geçersiz/yetkisiz olduğu için çapraz doğrulanmış çoklu kaynak kullanıldı.'
           : 'Gemini bağlantısı zaman aşımına uğradığı için çapraz doğrulanmış çoklu kaynak kullanıldı.';
     return { items: baseItems, provider: 'multi-source', warning };
   }
@@ -1641,7 +1699,7 @@ async function refreshFreeIntel(matches: MatchInput[]): Promise<void> {
         fetchedAt: Date.now(),
         provider
       };
-      saveCacheToDisk();
+      saveCacheToDisk('intel');
     } finally {
       inFlightIntel = null;
     }
@@ -1692,11 +1750,11 @@ async function runMultiSourceBulletinScan(
       fetchedAt: Date.now(),
       provider
     };
-    saveCacheToDisk();
+    saveCacheToDisk('intel');
 
     const message =
       provider === 'gemini-search'
-        ? `${updatedCount}/15 maç Gemini Lite + çapraz kadro doğrulaması ile güncellendi.`
+        ? `${updatedCount}/15 maç Gemini + çapraz kadro doğrulaması ile güncellendi.`
         : warning || `${updatedCount}/15 maç çapraz doğrulanmış çoklu kaynaktan güncellendi.`;
 
     return {
@@ -1711,22 +1769,23 @@ async function runMultiSourceBulletinScan(
   return inFlightManualScan;
 }
 
-async function fetchBulletinFromUpstream(): Promise<Record<string, unknown> | null> {
+async function fetchIndependentBulletin(): Promise<Record<string, unknown> | null> {
   if (inFlightBulletin) return inFlightBulletin;
   inFlightBulletin = (async () => {
     try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 10000);
-      const response = await fetch(UPSTREAM_STATE_URL, {
-        signal: controller.signal,
-        headers: { Accept: 'application/json' }
-      });
-      clearTimeout(timeout);
-      if (!response.ok) return cacheState.bulletin.data;
-      const data = (await response.json()) as Record<string, unknown>;
-      cacheState.bulletin = { data, fetchedAt: Date.now() };
-      saveCacheToDisk();
-      return data;
+      const scraped = await fetchFromSportotobul();
+      if (scraped && scraped.matches.length === 15) {
+        const data: Record<string, unknown> = {
+          week: scraped.week,
+          source: scraped.source,
+          updatedAtISO: scraped.updatedAtISO,
+          matches: scraped.matches
+        };
+        cacheState.bulletin = { data, fetchedAt: Date.now() };
+        saveCacheToDisk('bulletin');
+        return data;
+      }
+      return cacheState.bulletin.data;
     } catch {
       return cacheState.bulletin.data;
     } finally {
@@ -2049,11 +2108,12 @@ async function fetchLiveScoresForMatches(matches: MatchInput[]): Promise<{
 }
 
 async function runScheduledSync(waitForIntel = false) {
+  await ensureCacheHydrated();
   const now = Date.now();
   const bulletinStale =
     !cacheState.bulletin.data || now - cacheState.bulletin.fetchedAt > BULLETIN_TTL_MS;
   const bulletinData = bulletinStale
-    ? await fetchBulletinFromUpstream()
+    ? await fetchIndependentBulletin()
     : cacheState.bulletin.data;
 
   const rawMatches =
@@ -2078,13 +2138,307 @@ async function runScheduledSync(waitForIntel = false) {
   }
 }
 
+const SESSION_COOKIE_NAME = 'st_session';
+const SESSION_TTL_MS = 14 * 24 * 60 * 60 * 1000;
+const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32).toString('hex');
+
+function getSessionSecret(): string {
+  const configured = (process.env.SESSION_SECRET || '').trim();
+  if (configured) return configured;
+  const appPin = (process.env.APP_PIN || '').trim();
+  if (appPin) {
+    return crypto.createHmac('sha256', appPin).update('spor-toto-session-hmac-v1').digest('hex');
+  }
+  return EPHEMERAL_FALLBACK_SECRET;
+}
+
+function sha256Buffer(val: string): Buffer {
+  return crypto.createHash('sha256').update(val, 'utf-8').digest();
+}
+
+function verifyEnvPin(candidate: string, expected: string): boolean {
+  const a = sha256Buffer(candidate);
+  const b = sha256Buffer(expected);
+  return crypto.timingSafeEqual(a, b);
+}
+
+function hashPinWithSalt(pin: string): string {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(pin, salt, 64).toString('hex');
+  return `${salt}:${derived}`;
+}
+
+function verifySaltedPin(pin: string, stored: string): boolean {
+  const [salt, expectedHex] = stored.split(':');
+  if (!salt || !expectedHex) return false;
+  try {
+    const derived = crypto.scryptSync(pin, salt, 64);
+    const expected = Buffer.from(expectedHex, 'hex');
+    if (derived.length !== expected.length) return false;
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+function signSessionToken(): string {
+  const payload = Buffer.from(
+    JSON.stringify({ iat: Date.now(), exp: Date.now() + SESSION_TTL_MS, n: crypto.randomBytes(8).toString('hex') }),
+    'utf-8'
+  ).toString('base64url');
+  const sig = crypto.createHmac('sha256', getSessionSecret()).update(payload).digest('base64url');
+  return `${payload}.${sig}`;
+}
+
+function verifySessionToken(token: string | undefined | null): boolean {
+  if (!token || !token.includes('.')) return false;
+  const parts = token.split('.');
+  if (parts.length !== 2) return false;
+  const [payload, sig] = parts;
+  if (!payload || !sig) return false;
+  const expectedSig = crypto.createHmac('sha256', getSessionSecret()).update(payload).digest('base64url');
+  const a = sha256Buffer(sig);
+  const b = sha256Buffer(expectedSig);
+  if (!crypto.timingSafeEqual(a, b)) return false;
+  try {
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf-8')) as { exp?: number };
+    return typeof parsed.exp === 'number' && parsed.exp > Date.now();
+  } catch {
+    return false;
+  }
+}
+
+function parseCookies(req: express.Request): Record<string, string> {
+  const header = req.headers.cookie || '';
+  const out: Record<string, string> = {};
+  for (const part of header.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx <= 0) continue;
+    const k = part.slice(0, idx).trim();
+    const v = part.slice(idx + 1).trim();
+    if (k) out[k] = decodeURIComponent(v);
+  }
+  return out;
+}
+
+function extractRequestToken(req: express.Request): string | null {
+  const auth = req.headers.authorization;
+  if (typeof auth === 'string' && auth.toLowerCase().startsWith('bearer ')) {
+    const t = auth.slice(7).trim();
+    if (t) return t;
+  }
+  const cookies = parseCookies(req);
+  return cookies[SESSION_COOKIE_NAME] || null;
+}
+
+function setSessionCookie(req: express.Request, res: express.Response, token: string): void {
+  const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+  const maxAgeSec = Math.floor(SESSION_TTL_MS / 1000);
+  const attrs = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    `Max-Age=${maxAgeSec}`,
+    'HttpOnly',
+    isHttps ? 'SameSite=None' : 'SameSite=Lax',
+    ...(isHttps ? ['Secure', 'Partitioned'] : [])
+  ];
+  res.setHeader('Set-Cookie', attrs.join('; '));
+}
+
+function clearSessionCookie(req: express.Request, res: express.Response): void {
+  const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+  const attrs = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'Max-Age=0',
+    'HttpOnly',
+    isHttps ? 'SameSite=None' : 'SameSite=Lax',
+    ...(isHttps ? ['Secure', 'Partitioned'] : [])
+  ];
+  res.setHeader('Set-Cookie', attrs.join('; '));
+}
+
+const pinAttemptTracker = new Map<string, { count: number; resetAt: number }>();
+
+function checkPinRateLimit(ip: string): boolean {
+  const now = Date.now();
+  const entry = pinAttemptTracker.get(ip);
+  if (!entry || now > entry.resetAt) {
+    pinAttemptTracker.set(ip, { count: 1, resetAt: now + 10 * 60 * 1000 });
+    return true;
+  }
+  if (entry.count >= 12) return false;
+  entry.count += 1;
+  return true;
+}
+
 async function startServer() {
   loadCacheFromDisk();
 
   const app = express();
-  const PORT = 3000;
+  app.set('trust proxy', 1);
+  const PORT = Number(process.env.PORT) || 3000;
 
-  app.use(express.json({ limit: '1mb' }));
+  app.use(express.json({ limit: '4mb' }));
+
+  // Lightweight health endpoint for Render wake pings (public, no auth required)
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, ts: new Date().toISOString() });
+  });
+
+  // PIN Auth status / verify / setup / logout
+  app.get('/api/auth/status', async (req, res) => {
+    const envPin = (process.env.APP_PIN || '').trim();
+    const storedHash = envPin ? null : await getStoredPinHash();
+    const needsSetup = !envPin && !storedHash;
+    const token = extractRequestToken(req);
+    const authenticated = !needsSetup && verifySessionToken(token);
+    res.json({
+      authenticated,
+      pinRequired: true,
+      needsSetup
+    });
+  });
+
+  app.post('/api/auth/verify', async (req, res) => {
+    const ip = req.ip || 'unknown';
+    if (!checkPinRateLimit(ip)) {
+      res.status(429).json({ error: 'Çok fazla hatalı PIN denemesi. Lütfen birkaç dakika bekleyin.' });
+      return;
+    }
+    const rawPin = typeof (req.body as { pin?: unknown })?.pin === 'string'
+      ? (req.body as { pin: string }).pin.trim()
+      : '';
+    if (!rawPin) {
+      res.status(400).json({ error: 'Lütfen PIN kodunu girin.' });
+      return;
+    }
+
+    const envPin = (process.env.APP_PIN || '').trim();
+    let valid = false;
+    if (envPin) {
+      valid = verifyEnvPin(rawPin, envPin);
+    } else {
+      const storedHash = await getStoredPinHash();
+      if (!storedHash) {
+        res.status(409).json({ error: 'Önce bir başlangıç PIN kodu belirlenmeli.' });
+        return;
+      }
+      valid = verifySaltedPin(rawPin, storedHash);
+    }
+
+    if (!valid) {
+      res.status(401).json({ error: 'Hatalı PIN kodu.' });
+      return;
+    }
+
+    pinAttemptTracker.delete(ip);
+    const token = signSessionToken();
+    setSessionCookie(req, res, token);
+    res.json({ ok: true, token });
+  });
+
+  app.post('/api/auth/setup', async (req, res) => {
+    const envPin = (process.env.APP_PIN || '').trim();
+    if (envPin) {
+      res.status(409).json({ error: 'PIN sunucu ortamında (APP_PIN) zaten tanımlı.' });
+      return;
+    }
+    const existing = await getStoredPinHash();
+    if (existing) {
+      res.status(409).json({ error: 'PIN zaten tanımlanmış.' });
+      return;
+    }
+    const rawPin = typeof (req.body as { pin?: unknown })?.pin === 'string'
+      ? (req.body as { pin: string }).pin.trim()
+      : '';
+    if (rawPin.length < 4 || rawPin.length > 32) {
+      res.status(400).json({ error: 'PIN en az 4, en fazla 32 karakter olmalıdır.' });
+      return;
+    }
+
+    const claimed = await claimInitialPin(hashPinWithSalt(rawPin));
+    if (!claimed) {
+      res.status(409).json({ error: 'PIN zaten tanımlanmış.' });
+      return;
+    }
+    const token = signSessionToken();
+    setSessionCookie(req, res, token);
+    res.json({ ok: true, token });
+  });
+
+  app.post('/api/auth/logout', (req, res) => {
+    clearSessionCookie(req, res);
+    res.json({ ok: true });
+  });
+
+  // Auth & CSRF middleware protecting all remaining /api/* endpoints
+  app.use('/api', (req, res, next) => {
+    const token = extractRequestToken(req);
+    if (!verifySessionToken(token)) {
+      res.status(401).json({
+        code: 'AUTH_REQUIRED',
+        error: 'Oturum doğrulanmadı. Lütfen PIN ile giriş yapın.'
+      });
+      return;
+    }
+    // Enforce CSRF check on state-changing requests authenticated via cookie
+    if (
+      req.method !== 'GET' &&
+      req.method !== 'HEAD' &&
+      req.method !== 'OPTIONS' &&
+      !req.headers.authorization
+    ) {
+      const xrw = req.headers['x-requested-with'];
+      const origin = req.headers.origin;
+      const host = req.headers.host;
+      const originHostOk = origin && host ? (() => {
+        try {
+          return new URL(origin).host === host;
+        } catch {
+          return false;
+        }
+      })() : true;
+      if (xrw !== 'SporTotoAnaliz' || !originHostOk) {
+        res.status(403).json({ error: 'Geçersiz istek kaynağı.' });
+        return;
+      }
+    }
+    next();
+  });
+
+  // Cross-device Neon PostgreSQL synchronized state
+  app.get('/api/state', async (_req, res) => {
+    try {
+      const record = await loadSyncedState();
+      if (!record) {
+        res.json({ exists: false, state: null, version: 0, updatedAtISO: null });
+        return;
+      }
+      res.json({
+        exists: true,
+        state: record.state,
+        version: record.version,
+        updatedAtISO: record.updatedAtISO
+      });
+    } catch {
+      res.status(502).json({ error: 'Senkronize durum okunamadı.' });
+    }
+  });
+
+  app.put('/api/state', async (req, res) => {
+    try {
+      const body = req.body as { state?: unknown } | null;
+      if (!body || typeof body.state !== 'object' || body.state === null || Array.isArray(body.state)) {
+        res.status(400).json({ error: 'Geçersiz durum verisi.' });
+        return;
+      }
+      const saved = await saveSyncedState(body.state as Record<string, unknown>);
+      res.json({ ok: true, version: saved.version, updatedAtISO: saved.updatedAtISO });
+    } catch {
+      res.status(502).json({ error: 'Senkronize durum kaydedilemedi.' });
+    }
+  });
 
   app.get('/api/auto-data', async (_req, res) => {
     try {
@@ -2111,6 +2465,7 @@ async function startServer() {
 
   const handleBulletinScan = async (req: express.Request, res: express.Response) => {
     try {
+      await ensureCacheHydrated();
       const bodyMatches: MatchInput[] = Array.isArray((req.body as { matches?: unknown })?.matches)
         ? (req.body as { matches: unknown[] }).matches
             .map((raw): MatchInput | null => {
@@ -2155,6 +2510,7 @@ async function startServer() {
 
   app.post('/api/intel/refresh-match', async (req, res) => {
     try {
+      await ensureCacheHydrated();
       const body = req.body as (Partial<MatchInput> & { forceGemini?: unknown }) | null;
       const id = typeof body?.id === 'number' && Number.isInteger(body.id) ? body.id : 0;
       const home = typeof body?.home === 'string' ? body.home.trim().slice(0, 80) : '';
@@ -2179,7 +2535,7 @@ async function startServer() {
         const idx = cacheState.intel.items.findIndex((x) => x.id === id);
         if (idx >= 0) cacheState.intel.items[idx] = item;
         else cacheState.intel.items.push(item);
-        saveCacheToDisk();
+        saveCacheToDisk('intel');
       }
 
       res.json({
@@ -2193,13 +2549,14 @@ async function startServer() {
   });
 
   app.get('/api/live-state', async (_req, res) => {
+    await ensureCacheHydrated();
     const now = Date.now();
     const data =
       !cacheState.bulletin.data || now - cacheState.bulletin.fetchedAt > BULLETIN_TTL_MS
-        ? await fetchBulletinFromUpstream()
+        ? await fetchIndependentBulletin()
         : cacheState.bulletin.data;
     if (!data) {
-      res.status(502).json({ error: 'Upstream state unavailable' });
+      res.status(502).json({ error: 'Bülten verisi şu an alınamıyor' });
       return;
     }
     res.json(data);
@@ -2300,11 +2657,12 @@ async function startServer() {
     let modelName = GEMINI_MODEL;
     let usedManualMode = false;
     try {
+      await ensureCacheHydrated();
       const apiKey = getActiveGeminiApiKey();
       if (!apiKey) {
         res.status(400).json({
           error:
-            'VITE_GEMINI_API_KEY_BACKUP sunucu ortamında tanımlı değil. Lütfen AI Studio içindeki Settings > Secrets bölümünden VITE_GEMINI_API_KEY_BACKUP anahtarını kaydedin.'
+            'GEMINI_API_KEY sunucu ortamında tanımlı değil. AI Studio kullanıyorsanız Ayarlar > Gizli Anahtarlar (Settings > Secrets) panelinden, Render kullanıyorsanız Environment Variables bölümünden GEMINI_API_KEY ekleyin.'
         });
         return;
       }
@@ -2402,14 +2760,14 @@ async function startServer() {
 
         const orderByStrategy = (mItem: CachedGeminiMatchItem): PickRes[] => {
           const scores: Record<PickRes, number> = {
-            '1': mItem.pct['1'],
-            X: mItem.pct.X,
-            '2': mItem.pct['2']
+            '1': mItem.pct['1'] + (mItem.picks.includes('1') ? 35 : 0),
+            X: mItem.pct.X + (mItem.picks.includes('X') ? 35 : 0),
+            '2': mItem.pct['2'] + (mItem.picks.includes('2') ? 35 : 0)
           };
           if (strategy === 'contrarian') {
-            scores.X += mItem.pct.X >= 24 ? 6 : 3;
+            scores.X += mItem.pct.X >= 24 ? 10 : 5;
             const minSide: PickRes = mItem.pct['1'] <= mItem.pct['2'] ? '1' : '2';
-            scores[minSide] += 8;
+            scores[minSide] += 12;
           } else if (strategy === 'safe') {
             const top: PickRes =
               mItem.pct['1'] >= mItem.pct.X && mItem.pct['1'] >= mItem.pct['2']
@@ -2417,19 +2775,28 @@ async function startServer() {
                 : mItem.pct['2'] >= mItem.pct.X
                   ? '2'
                   : 'X';
-            scores[top] += 12;
+            scores[top] += 18;
           }
           return (['1', 'X', '2'] as PickRes[]).sort((a, b) => scores[b] - scores[a]);
         };
 
         const uncertaintyScore = (mItem: CachedGeminiMatchItem): number => {
           const s = (['1', 'X', '2'] as PickRes[]).sort((a, b) => mItem.pct[b] - mItem.pct[a]);
-          const base = 100 - (mItem.pct[s[0]] - mItem.pct[s[1]]);
-          if (strategy === 'contrarian') return base + (mItem.pct.X >= 26 ? 4 : 0);
+          const geminiPickSpread = (mItem.picks.length - 1) * 28;
+          const base = 100 - (mItem.pct[s[0]] - mItem.pct[s[1]]) + geminiPickSpread;
+          if (strategy === 'contrarian') return base + (mItem.pct.X >= 26 ? 6 : 0);
           return base;
         };
 
         const setLen = (mItem: CachedGeminiMatchItem, len: 1 | 2 | 3) => {
+          const existingClean = (['1', 'X', '2'] as PickRes[]).filter((o) =>
+            mItem.picks.includes(o)
+          );
+          if (existingClean.length === len) {
+            mItem.picks = existingClean;
+            mItem.status = len === 1 ? 'Banko' : len === 2 ? 'Çifte' : 'Kapalı';
+            return;
+          }
           const s = orderByStrategy(mItem);
           const chosen = s.slice(0, len);
           mItem.picks = (['1', 'X', '2'] as PickRes[]).filter((o) => chosen.includes(o));
@@ -2518,10 +2885,6 @@ async function startServer() {
         away: string;
         league: 'TR' | 'EU';
         date: string;
-        pct: { '1': number; X: number; '2': number };
-        standings?: string;
-        form?: string;
-        missing?: string;
       }
 
       const normalizeExistingMatches = (rawList: unknown): ExistingMatchSeed[] => {
@@ -2534,10 +2897,6 @@ async function startServer() {
               away?: unknown;
               league?: unknown;
               date?: unknown;
-              pct?: Record<string, unknown>;
-              standings?: { home?: unknown; away?: unknown } | unknown;
-              form?: { home?: unknown[]; away?: unknown[] } | unknown;
-              missing?: { home?: unknown; away?: unknown } | unknown;
             };
             const id = typeof r?.id === 'number' && Number.isInteger(r.id) ? r.id : idx + 1;
             const home = typeof r?.home === 'string' ? r.home.trim().slice(0, 80) : '';
@@ -2545,58 +2904,41 @@ async function startServer() {
             if (!home || !away) return null;
             const league: 'TR' | 'EU' = r?.league === 'TR' ? 'TR' : 'EU';
             const date = typeof r?.date === 'string' && r.date.trim() ? r.date.trim().slice(0, 32) : '-';
-            const p1Raw = Number(r?.pct?.['1']);
-            const pXRaw = Number(r?.pct?.['X'] ?? r?.pct?.['0']);
-            const p2Raw = Number(r?.pct?.['2']);
-            let p1 = Number.isFinite(p1Raw) && p1Raw >= 0 ? Math.round(p1Raw) : 40;
-            let pX = Number.isFinite(pXRaw) && pXRaw >= 0 ? Math.round(pXRaw) : 28;
-            let p2 = Number.isFinite(p2Raw) && p2Raw >= 0 ? Math.round(p2Raw) : 32;
-            const sum = p1 + pX + p2;
-            if (sum > 0 && sum !== 100) {
-              p1 = Math.round((p1 / sum) * 100);
-              pX = Math.round((pX / sum) * 100);
-              p2 = Math.max(0, 100 - p1 - pX);
-            }
-            const st = r?.standings as { home?: unknown; away?: unknown } | undefined;
-            const standings =
-              st && (typeof st.home === 'string' || typeof st.away === 'string')
-                ? [st.home, st.away].filter((x) => typeof x === 'string' && x.trim()).join(' / ')
-                : '';
-            const fm = r?.form as { home?: unknown[]; away?: unknown[] } | undefined;
-            const form =
-              fm && (Array.isArray(fm.home) || Array.isArray(fm.away))
-                ? `Ev:${Array.isArray(fm.home) ? fm.home.join('') : '-'} Dep:${Array.isArray(fm.away) ? fm.away.join('') : '-'}`
-                : '';
-            const ms = r?.missing as { home?: unknown; away?: unknown } | undefined;
-            const missingParts = [
-              typeof ms?.home === 'string' && ms.home.trim() ? `${home} eksik: ${ms.home.trim().slice(0, 80)}` : '',
-              typeof ms?.away === 'string' && ms.away.trim() ? `${away} eksik: ${ms.away.trim().slice(0, 80)}` : ''
-            ].filter(Boolean);
             return {
               id,
               home,
               away,
               league,
-              date,
-              pct: { '1': p1, X: pX, '2': p2 },
-              standings,
-              form,
-              missing: missingParts.join('; ')
+              date
             };
           })
           .filter((x): x is ExistingMatchSeed => x !== null);
         return parsedList.length === 15 ? parsedList : [];
       };
 
-      const existingBulletinMatches = !hasManualBulletin
+      let existingBulletinMatches = !hasManualBulletin
         ? (() => {
             const fromClient = normalizeExistingMatches(body.currentMatches);
             if (fromClient.length === 15) return fromClient;
             return normalizeExistingMatches(cacheState.bulletin.data?.matches);
           })()
         : [];
+      if (!hasManualBulletin && existingBulletinMatches.length !== 15) {
+        try {
+          const freshBulletin = await fetchIndependentBulletin();
+          if (freshBulletin && Array.isArray((freshBulletin as { matches?: unknown[] }).matches)) {
+            cacheState.bulletin = { data: freshBulletin, fetchedAt: Date.now() };
+            saveCacheToDisk('bulletin');
+            existingBulletinMatches = normalizeExistingMatches(
+              (freshBulletin as { matches?: unknown[] }).matches
+            );
+          }
+        } catch {
+          // keep empty if fallback scrape failed
+        }
+      }
       const hasExistingBulletin = existingBulletinMatches.length === 15;
-      const useGoogleSearch = !hasManualBulletin && !hasExistingBulletin;
+      const useGoogleSearch = !hasManualBulletin;
       const currentFixtureSig = hasExistingBulletin
         ? existingBulletinMatches.map((m) => `${m.id}:${m.home}|${m.away}`).join(',')
         : '';
@@ -2607,7 +2949,7 @@ async function startServer() {
         !hasManualBulletin &&
         cachedWeek &&
         cachedWeek.modelUsed === GEMINI_MODEL &&
-        cachedWeek.searchDateLabel === todayStr &&
+        cachedWeek.researchMode === 'external-search' &&
         (!currentFixtureSig || cachedWeek.fixtureSignature === currentFixtureSig) &&
         cachedWeek.matches.length === 15 &&
         Date.now() - cachedWeek.fetchedAt < GEMINI_COUPON_TTL_MS;
@@ -2616,7 +2958,7 @@ async function startServer() {
         const customized = buildCustomizedMatches(cachedWeek.matches);
         res.json({
           weekTitle: cachedWeek.weekTitle,
-          strategySummary: `${strategyLabels[strategy]} · ${minTL}–${maxTL} TL (Önbellekten 0 kota ile uyarlandı)`,
+          strategySummary: `${cachedWeek.strategySummary || strategyLabels[strategy]} · (Haftalık dış araştırma önbelleğinden 0 kota ile uyarlandı)`,
           searchDateLabel: cachedWeek.searchDateLabel,
           generatedAtISO: new Date().toISOString(),
           modelUsed: cachedWeek.modelUsed,
@@ -2633,7 +2975,12 @@ async function startServer() {
         : geminiQuotaCooldownUntil;
 
       if (Date.now() < activeCooldownUntil) {
-        if (!hasManualBulletin && cachedWeek && cachedWeek.matches.length === 15) {
+        if (
+          !hasManualBulletin &&
+          cachedWeek &&
+          cachedWeek.matches.length === 15 &&
+          (!currentFixtureSig || cachedWeek.fixtureSignature === currentFixtureSig)
+        ) {
           const customized = buildCustomizedMatches(cachedWeek.matches);
           res.json({
             weekTitle: cachedWeek.weekTitle,
@@ -2679,10 +3026,7 @@ async function startServer() {
 
         const existingBulletinLines = hasExistingBulletin
           ? existingBulletinMatches
-              .map((m) => {
-                const extras = [m.form, m.standings, m.missing].filter(Boolean).join(' | ');
-                return `${m.id}. ${m.home} - ${m.away} (${m.league}, ${m.date}) %${m.pct['1']}/${m.pct.X}/${m.pct['2']}${extras ? ` [${extras}]` : ''}`;
-              })
+              .map((m) => `${m.id}. ${m.home} - ${m.away} (${m.league}, ${m.date})`)
               .join('\n')
           : '';
 
@@ -2701,12 +3045,12 @@ async function startServer() {
             ].join('\n')
           : hasExistingBulletin
             ? [
-                `Bugünün tarihi: ${todayStr}. Sen Spor Toto veri analistisin.`,
-                '1. Uygulamada zaten mevcut olan 15 maçlık bülten, halkoyu yüzdeleri, form ve eksik bilgilerini analiz et; takım isimlerini veya yüzdeleri tekrar yazma.',
+                `Bugünün tarihi: ${todayStr}. Sen bağımsız futbol ve Spor Toto analistisin.`,
+                '1. Sana uygulamadaki yalnızca bu haftanın 15 maçlık fikstürü verildi. Uygulamanın iç verileri verilmedi; bu maçların güncel formunu, sakat/cezalı durumlarını, puan durumunu ve bahis/analiz beklentilerini Google Arama (googleSearch) ile DIŞ KAYNAKLARDAN bağımsız olarak araştır.',
                 `2. ${structureRuleLine} Strateji: ${strategyLabels[strategy]}.`,
-                '3. Picks formatı: ["1"], ["X"], ["2"], ["1","X"], ["1","2"], ["X","2"], ["1","X","2"]. Banko ve çifte tercihlerde en yüksek oynanan/ideal favoriyi ana tercih olarak koru; gereksiz beraberlik yığılması yapma.',
-                '4. SADECE geçerli ve kısa JSON ver. Her maçta "reason" en fazla 8 kelime, "analysis" ise 1 kısa cümle (max 12 kelime) olsun.',
-                'Şema: {"weekTitle":"...","strategySummary":"...","matches":[{"id":1,"picks":["1"],"reason":"...","analysis":["..."]}]}'
+                '3. Her maç için dış kaynaklara dayalı bağımsız olasılık tahminini ("pct": {"1":..,"X":..,"2":..}, toplamı 100), kendi yapay zeka tercihini ("picks": ["1"], ["X"], ["2"], ["1","X"], ["1","2"], ["X","2"], ["1","X","2"]), kısa dış kaynak gerekçesini ("reason", max 10 kelime) ve en fazla 2 kısa analiz maddesini ("analysis") yaz.',
+                '4. SADECE geçerli JSON ver. Tüm 15 maçı (id 1..15) eksiksiz dahil et.',
+                'Şema: {"weekTitle":"...","strategySummary":"...","matches":[{"id":1,"pct":{"1":55,"X":25,"2":20},"picks":["1"],"reason":"...","analysis":["...","..."]}]}'
               ].join('\n')
             : [
                 `Bugünün tarihi: ${todayStr}. Sen Spor Toto veri analistisin.`,
@@ -2732,7 +3076,7 @@ async function startServer() {
             ].filter(Boolean)
           : hasExistingBulletin
             ? [
-                `Bugünün gerçek tarihi: ${todayStr}. Uygulamada hazır bulunan aşağıdaki 15 maçlık bülteni analiz ederek seçili bütçe ve stratejiye uygun kuponu oluştur (bülten arama yapma):`,
+                `Bugünün gerçek tarihi: ${todayStr}. Aşağıdaki 15 maçlık Spor Toto fikstürünü Google Arama (googleSearch) ile DIŞ KAYNAKLARDAN (güncel form, eksik/sakat haberleri, oran ve maç analizleri) bağımsız olarak araştır ve kendi yapay zeka oran/kupon önerini oluştur:`,
                 existingBulletinLines,
                 `Bütçe: ${minTL}–${maxTL} TL (${minCols}–${maxCols} kolon). ${
                   hasExactStructure
@@ -2741,7 +3085,7 @@ async function startServer() {
                 } Strateji: ${strategyLabels[strategy]}.`,
                 filterTextLines.length > 0 ? `Filtreler: ${filterTextLines.join(', ')}` : '',
                 lockLines.length > 0 ? `Kilitler: ${lockLines.join(', ')}` : '',
-                'Yalnızca 15 maçlık JSON döndür.'
+                'Sadece 15 maçlık geçerli JSON döndür.'
               ].filter(Boolean)
             : [
                 `Bugünün gerçek tarihi: ${todayStr}. Google Arama (googleSearch) ile sadece ${todayStr} tarihinden sonraki en yakın haftanın güncel 15 maçlık Türkiye Spor Toto bültenini ve oynanma yüzdelerini tek seferde çek; kesinlikle eski haftaları getirme.`,
@@ -2761,23 +3105,53 @@ async function startServer() {
         });
 
         const chosenModel = GEMINI_MODEL;
+        const supportsThinkingBudget =
+          chosenModel.toLowerCase().includes('2.5') || chosenModel.toLowerCase().includes('3');
+        const buildModelConfig = (withThinkingZero: boolean) => {
+          const base = useGoogleSearch
+            ? {
+                systemInstruction,
+                tools: [{ googleSearch: {} }],
+                maxOutputTokens: GEMINI_MAX_OUTPUT_TOKENS
+              }
+            : {
+                systemInstruction,
+                responseMimeType: 'application/json',
+                maxOutputTokens: GEMINI_MAX_OUTPUT_TOKENS
+              };
+          return withThinkingZero && supportsThinkingBudget
+            ? { ...base, thinkingConfig: { thinkingBudget: 0 } }
+            : base;
+        };
+
         let response: Awaited<ReturnType<typeof ai.models.generateContent>>;
         try {
-          response = await ai.models.generateContent({
-            model: GEMINI_MODEL,
-            contents: promptParts.join('\n'),
-            config: useGoogleSearch
-              ? {
-                  systemInstruction,
-                  tools: [{ googleSearch: {} }],
-                  maxOutputTokens: GEMINI_MAX_OUTPUT_TOKENS
-                }
-              : {
-                  systemInstruction,
-                  responseMimeType: 'application/json',
-                  maxOutputTokens: GEMINI_MAX_OUTPUT_TOKENS
-                }
-          });
+          try {
+            response = await ai.models.generateContent({
+              model: GEMINI_MODEL,
+              contents: promptParts.join('\n'),
+              config: buildModelConfig(true)
+            });
+          } catch (innerErr) {
+            const innerMsg =
+              innerErr instanceof Error ? innerErr.message.toLowerCase() : String(innerErr).toLowerCase();
+            const innerStatus = (innerErr as { status?: number })?.status;
+            if (
+              supportsThinkingBudget &&
+              (innerStatus === 400 ||
+                innerMsg.includes('thinking') ||
+                innerMsg.includes('400') ||
+                innerMsg.includes('invalid'))
+            ) {
+              response = await ai.models.generateContent({
+                model: GEMINI_MODEL,
+                contents: promptParts.join('\n'),
+                config: buildModelConfig(false)
+              });
+            } else {
+              throw innerErr;
+            }
+          }
         } catch (err) {
           const m = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
           if (m.includes('429') || m.includes('quota') || m.includes('resource_exhausted')) {
@@ -2795,44 +3169,113 @@ async function startServer() {
           throw new Error('EMPTY_RESPONSE');
         }
 
+        interface RawGeminiMatchRow {
+          id?: unknown;
+          home?: unknown;
+          away?: unknown;
+          league?: unknown;
+          date?: unknown;
+          pct?: Record<string, unknown>;
+          picks?: unknown;
+          reason?: unknown;
+          analysis?: unknown;
+        }
+
         const fenced = rawText.match(/```(?:json)?\s*([\s\S]*?)```/i);
         const stripped = (fenced ? fenced[1] : rawText).trim();
         const firstBrace = stripped.indexOf('{');
         const lastBrace = stripped.lastIndexOf('}');
         const jsonText =
           firstBrace >= 0 && lastBrace > firstBrace ? stripped.slice(firstBrace, lastBrace + 1) : null;
-        if (!jsonText) {
-          throw new Error('INVALID_JSON');
-        }
 
-        const cleanJson = jsonText
-          .replace(/,\s*([}\]])/g, '$1')
-          .replace(/[\u0000-\u0019]+/g, ' ');
-
-        const parsed = JSON.parse(cleanJson) as {
+        let parsed: {
           weekTitle?: string;
           strategySummary?: string;
-          matches?: Array<{
-            id?: unknown;
-            home?: unknown;
-            away?: unknown;
-            league?: unknown;
-            date?: unknown;
-            pct?: Record<string, unknown>;
-            picks?: unknown;
-            reason?: unknown;
-            analysis?: unknown;
-          }>;
-        };
+          matches?: RawGeminiMatchRow[];
+        } = {};
 
-        if (!Array.isArray(parsed.matches) || parsed.matches.length < 15) {
+        if (jsonText) {
+          const cleanJson = jsonText
+            .replace(/,\s*([}\]])/g, '$1')
+            .replace(/[\u0000-\u0019]+/g, ' ');
+          try {
+            parsed = JSON.parse(cleanJson) as typeof parsed;
+          } catch {
+            // Try recovering individual match objects if truncated JSON
+            parsed = {};
+          }
+        }
+
+        if (!Array.isArray(parsed.matches) || parsed.matches.length === 0) {
+          const recoveredRows: RawGeminiMatchRow[] = [];
+          const cleanRaw = stripped.replace(/[\u0000-\u0019]+/g, ' ');
+          let depth = 0;
+          let startIdx = -1;
+          let inStr = false;
+          let escaped = false;
+          for (let i = 0; i < cleanRaw.length; i++) {
+            const ch = cleanRaw[i];
+            if (escaped) {
+              escaped = false;
+              continue;
+            }
+            if (ch === '\\' && inStr) {
+              escaped = true;
+              continue;
+            }
+            if (ch === '"') {
+              inStr = !inStr;
+              continue;
+            }
+            if (inStr) continue;
+            if (ch === '{') {
+              if (depth === 0) startIdx = i;
+              depth++;
+            } else if (ch === '}' && depth > 0) {
+              depth--;
+              if (depth === 0 && startIdx >= 0) {
+                const candidate = cleanRaw.slice(startIdx, i + 1);
+                if (/"id"\s*:/.test(candidate) && /"picks"\s*:/.test(candidate)) {
+                  try {
+                    const obj = JSON.parse(candidate.replace(/,\s*([}\]])/g, '$1')) as RawGeminiMatchRow;
+                    if (obj && typeof obj === 'object' && 'id' in obj) recoveredRows.push(obj);
+                  } catch {
+                    // skip malformed row fragment
+                  }
+                }
+                startIdx = -1;
+              }
+            }
+          }
+          if (recoveredRows.length > 0) {
+            parsed.matches = recoveredRows;
+          }
+        }
+
+        if (!hasExistingBulletin && (!Array.isArray(parsed.matches) || parsed.matches.length < 15)) {
           throw new Error(
-            `INCOMPLETE_MATCHES:${Array.isArray(parsed.matches) ? parsed.matches.length : 0}`
+            !jsonText
+              ? 'INVALID_JSON'
+              : `INCOMPLETE_MATCHES:${Array.isArray(parsed.matches) ? parsed.matches.length : 0}`
           );
         }
 
-        const normalizedMatches: CachedGeminiMatchItem[] = parsed.matches.slice(0, 15).map((raw, idx) => {
-          const existing = hasExistingBulletin ? existingBulletinMatches[idx] : undefined;
+        const rawMatchRows = Array.isArray(parsed.matches) ? parsed.matches : [];
+        if (hasExistingBulletin && rawMatchRows.length === 0) {
+          throw new Error('EMPTY_JSON_MATCHES');
+        }
+        const rawById = new Map<number, RawGeminiMatchRow>();
+        rawMatchRows.forEach((row, idx) => {
+          const rid = typeof row.id === 'number' && Number.isInteger(row.id) ? row.id : idx + 1;
+          if (!rawById.has(rid)) rawById.set(rid, row);
+        });
+
+        const loopSource = hasExistingBulletin ? existingBulletinMatches : rawMatchRows.slice(0, 15);
+        const normalizedMatches: CachedGeminiMatchItem[] = loopSource.map((item, idx) => {
+          const existing = hasExistingBulletin ? (item as ExistingMatchSeed) : undefined;
+          const raw: RawGeminiMatchRow = hasExistingBulletin
+            ? rawById.get(existing!.id) ?? rawMatchRows[idx] ?? {}
+            : (item as RawGeminiMatchRow);
           const id = existing?.id ?? idx + 1;
           const home =
             existing?.home ||
@@ -2848,9 +3291,9 @@ async function startServer() {
           const pRaw1 = Number(raw.pct?.['1']);
           const pRawX = Number(raw.pct?.['X'] ?? raw.pct?.['0']);
           const pRaw2 = Number(raw.pct?.['2']);
-          let p1 = existing?.pct['1'] ?? (Number.isFinite(pRaw1) && pRaw1 >= 0 ? Math.round(pRaw1) : 40);
-          let pX = existing?.pct.X ?? (Number.isFinite(pRawX) && pRawX >= 0 ? Math.round(pRawX) : 28);
-          let p2 = existing?.pct['2'] ?? (Number.isFinite(pRaw2) && pRaw2 >= 0 ? Math.round(pRaw2) : 32);
+          let p1 = Number.isFinite(pRaw1) && pRaw1 >= 0 ? Math.round(pRaw1) : 40;
+          let pX = Number.isFinite(pRawX) && pRawX >= 0 ? Math.round(pRawX) : 28;
+          let p2 = Number.isFinite(pRaw2) && pRaw2 >= 0 ? Math.round(pRaw2) : 32;
           const sum = p1 + pX + p2;
           if (sum <= 0) {
             p1 = 40;
@@ -2879,7 +3322,7 @@ async function startServer() {
           const reason =
             typeof raw.reason === 'string' && raw.reason.trim()
               ? raw.reason.trim()
-              : 'Oynanma yüzdesi ve maç profiline göre seçildi.';
+              : 'Dış kaynak analizi ve form durumuna göre seçildi.';
           const rawAnalysis = Array.isArray(raw.analysis)
             ? raw.analysis
                 .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
@@ -2920,6 +3363,7 @@ async function startServer() {
         const freshWeek: CachedGeminiWeek = {
           searchDateLabel: todayStr,
           fixtureSignature: currentFixtureSig,
+          researchMode: hasManualBulletin ? 'manual' : 'external-search',
           weekTitle:
             typeof parsed.weekTitle === 'string' && parsed.weekTitle.trim()
               ? parsed.weekTitle.trim()
@@ -2936,7 +3380,7 @@ async function startServer() {
         };
 
         cacheState.geminiWeek = freshWeek;
-        saveCacheToDisk();
+        saveCacheToDisk('gemini_week');
         return freshWeek;
       };
 
@@ -2976,17 +3420,18 @@ async function startServer() {
         low.includes('401') ||
         low.includes('403')
       ) {
-        res.status(401).json({
+        res.status(400).json({
+          code: 'GEMINI_KEY_INVALID',
           error:
-            'VITE_GEMINI_API_KEY_BACKUP geçersiz veya yetkisiz görünüyor. Lütfen AI Studio > Settings > Secrets üzerinden geçerli bir Gemini API anahtarı (AIza...) tanımlayın.'
+            'GEMINI_API_KEY geçersiz veya yetkisiz görünüyor. Lütfen sunucu ortamında geçerli bir Gemini API anahtarı (AIza...) tanımlayın.'
         });
         return;
       }
       if (low.includes('quota') || low.includes('resource_exhausted') || low.includes('429')) {
         res.status(429).json({
           error: usedManualMode
-            ? 'Gemini API kota sınırına ulaşıldı. Lütfen kısa süre sonra tekrar deneyin veya Settings > Secrets üzerinden VITE_GEMINI_API_KEY_BACKUP anahtarını güncelleyin.'
-            : 'Canlı Google Arama (googleSearch) kota sınırına (429) ulaşıldı. Hemen devam etmek için aşağıdaki "Bülteni Manuel Yapıştır" alanına Nesine listesini yapıştırıp arama kotası olmadan kupon üretebilirsiniz.'
+            ? 'Gemini API kota sınırına ulaşıldı. Lütfen kısa süre sonra tekrar deneyin veya sunucu ortamındaki GEMINI_API_KEY anahtarını güncelleyin.'
+            : 'Gemini API kota sınırına (429) ulaşıldı. Mevcut bülten analizinin yenilenmesi için kısa süre bekleyip tekrar deneyin.'
         });
         return;
       }
@@ -2997,7 +3442,7 @@ async function startServer() {
         return;
       }
       res.status(502).json({
-        error: `Gemini bülten araması sırasında hata oluştu: ${msg.slice(0, 220)}`
+        error: `Mevcut bülten Gemini ile analiz edilirken hata oluştu: ${msg.slice(0, 220)}`
       });
     }
   });

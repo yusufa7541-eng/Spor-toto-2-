@@ -547,6 +547,13 @@ export const AiCouponTab: React.FC<AiCouponTabProps> = ({
           </div>
         </div>
 
+        {(activeVariant?.comment || aiCoupon.comment) && (
+          <div className="bg-emerald-50/70 border border-emerald-200/80 rounded-xl px-3.5 py-2.5 text-xs text-emerald-950 leading-relaxed">
+            <span className="font-bold text-emerald-800 mr-1.5">Model Genel Görüşü:</span>
+            <span>{activeVariant?.comment || aiCoupon.comment}</span>
+          </div>
+        )}
+
         {/* Live Interactive AI Filter Editor */}
         {Object.keys(aiCoupon.selections).length === 15 && (
           <div className="border border-slate-200 rounded-xl overflow-hidden bg-slate-50/70">

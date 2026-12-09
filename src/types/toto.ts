@@ -114,7 +114,18 @@ export interface PlayedCoupon {
   createdAtISO: string;
   unitPrice: number;
   isPlayed: boolean;
+  weekNo?: number;
+  fixtureSig?: string;
   columns: PickOption[][];
+}
+
+export interface LiveBulletinState {
+  weekNo: number;
+  matches: MatchItem[];
+  matchResults: Record<number, PickOption | null>;
+  matchScores: Record<number, string>;
+  liveStatuses: Record<number, LiveMatchStatus>;
+  allFinishedAtISO: string | null;
 }
 
 export interface HistoryColumnSummary {
@@ -155,6 +166,7 @@ export interface AiCouponVariant {
   profile: AiFilterProfile;
   title: string;
   subtitle: string;
+  comment?: string;
   selections: Record<number, PickOption[]>;
   columns: PickOption[][];
   appliedFilters: FilterConfig;
@@ -170,6 +182,7 @@ export interface AiCouponData {
   minTL: number;
   maxTL: number;
   strategy: 'balanced' | 'safe' | 'contrarian';
+  comment?: string;
   activeProfile?: AiFilterProfile;
   variants?: Record<AiFilterProfile, AiCouponVariant>;
   appliedFilters?: FilterConfig;
@@ -259,6 +272,7 @@ export interface GeminiCouponData {
   targetDoubles?: number | null;
   targetTriples?: number | null;
   targetComboMode?: 'auto' | 'exact' | 'filtered';
+  isManual?: boolean;
   fromCache?: boolean;
   cachedAtISO?: string;
 }

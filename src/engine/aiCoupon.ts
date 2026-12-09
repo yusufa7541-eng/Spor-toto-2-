@@ -12,6 +12,7 @@ import {
   YouTubeChannel
 } from '../types/toto';
 import {
+  evaluateColumnsPayout,
   generateFilteredColumns,
   getBlendedWeights,
   getDefaultFavorite,
@@ -336,6 +337,79 @@ export function formatAppliedFiltersSummary(
     : `Mod: ${modeLabel} · ${counts.kapali}K · ${counts.cifte}Ç · ${counts.banko}B | Sürpriz ${activeFilters.totalSurpMin}–${activeFilters.totalSurpMax} · Beraberlik ${activeFilters.drawMin}–${activeFilters.drawMax} · Ters ${activeFilters.upsetMin}–${activeFilters.upsetMax} · Ardışık (1≤${activeFilters.maxSeq1}, X≤${activeFilters.maxSeqX}, 2≤${activeFilters.maxSeq2})`;
 }
 
+function buildProfileStrategyComment(params: {
+  profile: AiFilterProfile;
+  systemMode: SystemMode;
+  strategy: 'balanced' | 'safe' | 'contrarian';
+  matches: MatchItem[];
+  selections: Record<number, PickOption[]>;
+  columns: PickOption[][];
+  filters: FilterConfig;
+  byUncertainty: MatchUncertaintyInfo[];
+  geminiCoupon?: GeminiCouponData | null;
+}): string {
+  const {
+    profile,
+    systemMode,
+    strategy,
+    matches,
+    selections,
+    columns,
+    filters,
+    byUncertainty,
+    geminiCoupon
+  } = params;
+
+  const bankoList: string[] = [];
+  const riskList: string[] = [];
+  for (const item of byUncertainty) {
+    const sel = selections[item.m.id] ?? [];
+    if (sel.length === 1 && bankoList.length < 3) {
+      bankoList.push(`${item.m.home}–${item.m.away} (${sel[0]})`);
+    } else if (sel.length >= 2 && riskList.length < 3) {
+      riskList.push(`${item.m.home}–${item.m.away} (${sel.join('/')})`);
+    }
+  }
+
+  const stratLabel =
+    strategy === 'safe'
+      ? 'favori koruma odaklı güvenli'
+      : strategy === 'contrarian'
+        ? 'sürpriz ve yüksek ikramiye hedefli'
+        : 'risk-bütçe dengeli';
+
+  const modeLabel = SYSTEM_MODE_LABELS[systemMode];
+  const payout = evaluateColumnsPayout(matches, columns);
+
+  const avgDraws =
+    columns.length > 0
+      ? (
+          columns.reduce(
+            (acc, c) => acc + c.filter((o) => o === 'X').length,
+            0
+          ) / columns.length
+        ).toFixed(1)
+      : '0';
+
+  const parts: string[] = [];
+  parts.push(
+    `Genel Görüş (${PROFILE_META[profile].title}): ${stratLabel} yaklaşımla ${modeLabel} modunda ${columns.length} kolona optimize edildi.`
+  );
+  if (bankoList.length > 0) {
+    parts.push(`Ana banko dayanakları: ${bankoList.join(', ')}.`);
+  }
+  if (riskList.length > 0) {
+    parts.push(`Kritik belirsizlik/sürpriz koruması: ${riskList.join(', ')}.`);
+  }
+  parts.push(
+    `Kolon başına ortalama ${avgDraws} beraberlik, sürpriz bandı ${filters.totalSurpMin}–${filters.totalSurpMax} ve ikramiye profili "${payout.label}".`
+  );
+  if (geminiCoupon?.strategySummary) {
+    parts.push('Gemini (%35) ve YouTube analiz ağırlıkları karışıma dahil edildi.');
+  }
+  return parts.join(' ');
+}
+
 export function recalculateAiVariantWithFilters(params: {
   aiCoupon: AiCouponData;
   matches: MatchItem[];
@@ -384,11 +458,31 @@ export function recalculateAiVariantWithFilters(params: {
     })
   };
 
+  const evaluated = evaluateMatchUncertainties(
+    matches,
+    ytChannels,
+    geminiCoupon,
+    aiCoupon.strategy || 'balanced'
+  );
+  const byUncertainty = [...evaluated].sort((a, b) => b.uncertainty - a.uncertainty);
+  const nextComment = buildProfileStrategyComment({
+    profile: activeProfile,
+    systemMode,
+    strategy: aiCoupon.strategy || 'balanced',
+    matches,
+    selections,
+    columns: result.columns,
+    filters: nextFilters,
+    byUncertainty,
+    geminiCoupon
+  });
+
   const nextVariants = aiCoupon.variants
     ? {
         ...aiCoupon.variants,
         [activeProfile]: {
           ...aiCoupon.variants[activeProfile],
+          comment: nextComment,
           columns: result.columns,
           appliedFilters: { ...nextFilters },
           systemMode,
@@ -399,6 +493,7 @@ export function recalculateAiVariantWithFilters(params: {
 
   return {
     ...aiCoupon,
+    comment: nextComment,
     columns: result.columns,
     appliedFilters: { ...nextFilters },
     systemMode,
@@ -995,10 +1090,23 @@ function buildVariantForProfile(params: {
     banko: finalBanko
   });
 
+  const comment = buildProfileStrategyComment({
+    profile,
+    systemMode: fixedMode,
+    strategy,
+    matches,
+    selections,
+    columns: finalCols,
+    filters: activeFilters,
+    byUncertainty,
+    geminiCoupon
+  });
+
   return {
     profile,
     title: PROFILE_META[profile].title,
     subtitle: PROFILE_META[profile].subtitle,
+    comment,
     selections,
     columns: finalCols,
     appliedFilters: { ...activeFilters },
@@ -1025,6 +1133,7 @@ export function selectAiProfile(
   return {
     ...data,
     activeProfile: profile,
+    comment: chosen.comment ?? data.comment,
     selections: chosen.selections,
     columns: chosen.columns,
     appliedFilters: chosen.appliedFilters,
@@ -1090,6 +1199,7 @@ export function buildAiCoupon(params: AiGenerationParams): AiCouponData {
     minTL,
     maxTL,
     strategy,
+    comment: active.comment,
     activeProfile: active.profile,
     variants,
     appliedFilters: active.appliedFilters,

@@ -4,8 +4,10 @@ import {
   Bot,
   CalendarDays,
   ListChecks,
+  Lock,
   Sparkles,
   Ticket,
+  Trophy,
   Tv,
   Upload
 } from 'lucide-react';
@@ -14,9 +16,11 @@ import { BulletinTab } from './components/BulletinTab';
 import { GeminiCouponTab } from './components/GeminiCouponTab';
 import { HistoryTab } from './components/HistoryTab';
 import { ImportBulletinModal, PackerModal } from './components/Modals';
+import { PinGate } from './components/PinGate';
 import { PlayedTab } from './components/PlayedTab';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallButton';
 import { YoutubeTab } from './components/YoutubeTab';
+import { apiFetch, setInMemoryAuthToken, setOnUnauthorizedHandler } from './utils/api';
 import {
   createDefaultFilters,
   INITIAL_MATCHES,
@@ -44,6 +48,7 @@ import {
   GeminiCouponData,
   HistoryWeek,
   Last5Item,
+  LiveBulletinState,
   LiveMatchStatus,
   MatchItem,
   PickOption,
@@ -68,8 +73,72 @@ const STORAGE_KEYS = {
   matchResults: 'st_v3_match_results',
   matchScores: 'st_v3_match_scores',
   aiCoupon: 'st_v3_ai_coupon',
-  geminiCoupon: 'st_v3_gemini_coupon'
+  geminiCoupon: 'st_v3_gemini_coupon',
+  liveBulletin: 'st_v3_live_bulletin'
 };
+
+const LIVE_SWITCH_DELAY_MS = 24 * 60 * 60 * 1000;
+
+function getFixtureSig(list: MatchItem[]): string {
+  return list.map((m) => `${m.home}|${m.away}`).join(',');
+}
+
+function evaluateLiveCompletion(live: LiveBulletinState): {
+  finishedCount: number;
+  allFinished: boolean;
+  estimatedFinishedAtMs: number | null;
+} {
+  if (!Array.isArray(live.matches) || live.matches.length !== 15) {
+    return { finishedCount: 0, allFinished: false, estimatedFinishedAtMs: null };
+  }
+  let finishedCount = 0;
+  let maxKickoffMs = 0;
+  let allHaveKickoff = true;
+
+  for (const m of live.matches) {
+    const st = live.liveStatuses?.[m.id];
+    const res = live.matchResults?.[m.id];
+    const isDone = st?.state === 'post' || (Boolean(res) && st?.state !== 'in');
+    if (isDone) {
+      finishedCount++;
+      const kMs = st?.kickoffISO ? Date.parse(st.kickoffISO) : NaN;
+      if (Number.isFinite(kMs)) {
+        if (kMs > maxKickoffMs) maxKickoffMs = kMs;
+      } else {
+        allHaveKickoff = false;
+      }
+    }
+  }
+
+  const allFinished = finishedCount === 15;
+  if (!allFinished) {
+    return { finishedCount, allFinished: false, estimatedFinishedAtMs: null };
+  }
+
+  const nowMs = Date.now();
+  const estimatedFinishedAtMs =
+    allHaveKickoff && maxKickoffMs > 0
+      ? Math.min(nowMs, maxKickoffMs + 120 * 60 * 1000)
+      : nowMs;
+
+  return { finishedCount, allFinished: true, estimatedFinishedAtMs };
+}
+
+function withUpdatedLiveCompletion(live: LiveBulletinState): LiveBulletinState {
+  const { allFinished, estimatedFinishedAtMs } = evaluateLiveCompletion(live);
+  if (allFinished) {
+    const existingMs = live.allFinishedAtISO ? Date.parse(live.allFinishedAtISO) : NaN;
+    if (Number.isFinite(existingMs)) return live;
+    return {
+      ...live,
+      allFinishedAtISO: new Date(estimatedFinishedAtMs ?? Date.now()).toISOString()
+    };
+  }
+  if (live.allFinishedAtISO !== null) {
+    return { ...live, allFinishedAtISO: null };
+  }
+  return live;
+}
 
 function isMatchWindowActive(
   matchList: MatchItem[],
@@ -137,8 +206,17 @@ const NAV_ITEMS: { id: TabId; label: string; mobileLabel: string; icon: React.Re
 ];
 
 export default function App() {
+  const [authStatus, setAuthStatus] = useState<'checking' | 'locked' | 'unlocked'>('checking');
+  const [authNeedsSetup, setAuthNeedsSetup] = useState(false);
+  const [dbHydrated, setDbHydrated] = useState(false);
+  const [winBannerDismissedKey, setWinBannerDismissedKey] = useState<string>('');
+
   const [activeTab, setActiveTab] = useState<TabId>('bulletin');
   const [weekNo, setWeekNo] = useState<number>(() => loadJson(STORAGE_KEYS.weekNo, INITIAL_WEEK_NO));
+  const weekNoRef = useRef(weekNo);
+  useEffect(() => {
+    weekNoRef.current = weekNo;
+  }, [weekNo]);
   const [matches, setMatches] = useState<MatchItem[]>(() =>
     loadJson(STORAGE_KEYS.matches, INITIAL_MATCHES)
   );
@@ -164,7 +242,6 @@ export default function App() {
     loadJson(STORAGE_KEYS.userNotes, {})
   );
   const unitPrice = 10;
-  const [liveStatuses, setLiveStatuses] = useState<Record<number, LiveMatchStatus>>({});
   const [lastLiveSyncISO, setLastLiveSyncISO] = useState<string | null>(null);
   const [hasLiveMatch, setHasLiveMatch] = useState(false);
   const [filters, setFilters] = useState<FilterConfig>(() =>
@@ -201,6 +278,31 @@ export default function App() {
   const [geminiCoupon, setGeminiCoupon] = useState<GeminiCouponData | null>(() =>
     loadJson<GeminiCouponData | null>(STORAGE_KEYS.geminiCoupon, null)
   );
+  const [liveBulletin, setLiveBulletin] = useState<LiveBulletinState>(() => {
+    const saved = loadJson<LiveBulletinState | null>(STORAGE_KEYS.liveBulletin, null);
+    if (saved && Array.isArray(saved.matches) && saved.matches.length === 15) {
+      return {
+        weekNo: typeof saved.weekNo === 'number' ? saved.weekNo : loadJson(STORAGE_KEYS.weekNo, INITIAL_WEEK_NO),
+        matches: saved.matches,
+        matchResults: saved.matchResults || {},
+        matchScores: saved.matchScores || {},
+        liveStatuses: saved.liveStatuses || {},
+        allFinishedAtISO: typeof saved.allFinishedAtISO === 'string' ? saved.allFinishedAtISO : null
+      };
+    }
+    return {
+      weekNo: loadJson(STORAGE_KEYS.weekNo, INITIAL_WEEK_NO),
+      matches: loadJson(STORAGE_KEYS.matches, INITIAL_MATCHES),
+      matchResults: loadJson(STORAGE_KEYS.matchResults, {}),
+      matchScores: loadJson(STORAGE_KEYS.matchScores, {}),
+      liveStatuses: {},
+      allFinishedAtISO: null
+    };
+  });
+  const liveBulletinRef = useRef(liveBulletin);
+  useEffect(() => {
+    liveBulletinRef.current = liveBulletin;
+  }, [liveBulletin]);
 
   // Modals & UI feedback
   const [toastMsg, setToastMsg] = useState<string | null>(null);
@@ -230,7 +332,7 @@ export default function App() {
     return () => clearTimeout(t);
   }, [toastMsg]);
 
-  // Persist slices cleanly
+  // Keep localStorage only as fast offline cache
   useEffect(() => saveJson(STORAGE_KEYS.weekNo, weekNo), [weekNo]);
   useEffect(() => saveJson(STORAGE_KEYS.matches, matches), [matches]);
   useEffect(() => saveJson(STORAGE_KEYS.selections, selections), [selections]);
@@ -246,15 +348,361 @@ export default function App() {
   useEffect(() => saveJson(STORAGE_KEYS.matchScores, matchScores), [matchScores]);
   useEffect(() => saveJson(STORAGE_KEYS.aiCoupon, aiCoupon), [aiCoupon]);
   useEffect(() => saveJson(STORAGE_KEYS.geminiCoupon, geminiCoupon), [geminiCoupon]);
+  useEffect(() => saveJson(STORAGE_KEYS.liveBulletin, liveBulletin), [liveBulletin]);
+
+  const syncedStatePayload = useMemo(
+    () => ({
+      weekNo,
+      matches,
+      selections,
+      customBanko,
+      filters,
+      customGroupIds: Array.from(customGroupIds),
+      customPresets,
+      playedCoupons,
+      historyWeeks,
+      userNotes,
+      ytChannels,
+      matchResults,
+      matchScores,
+      aiCoupon,
+      geminiCoupon,
+      liveBulletin
+    }),
+    [
+      weekNo,
+      matches,
+      selections,
+      customBanko,
+      filters,
+      customGroupIds,
+      customPresets,
+      playedCoupons,
+      historyWeeks,
+      userNotes,
+      ytChannels,
+      matchResults,
+      matchScores,
+      aiCoupon,
+      geminiCoupon,
+      liveBulletin
+    ]
+  );
+
+  const syncedStateRef = useRef(syncedStatePayload);
+  useEffect(() => {
+    syncedStateRef.current = syncedStatePayload;
+  }, [syncedStatePayload]);
+
+  const syncSkipRef = useRef(false);
+  const lastSyncedJsonRef = useRef('');
+  const dirtySinceHydrateRef = useRef(false);
+
+  const applyServerStateSnapshot = useCallback((srv: Record<string, unknown>) => {
+    syncSkipRef.current = true;
+    if (typeof srv.weekNo === 'number' && Number.isInteger(srv.weekNo)) {
+      setWeekNo(srv.weekNo);
+    }
+    if (Array.isArray(srv.matches) && srv.matches.length === 15) {
+      setMatches(srv.matches as MatchItem[]);
+    }
+    if (srv.selections && typeof srv.selections === 'object') {
+      setSelections(srv.selections as Record<number, PickOption[]>);
+    }
+    if (srv.customBanko && typeof srv.customBanko === 'object') {
+      setCustomBanko(srv.customBanko as Record<number, PickOption>);
+    }
+    if (srv.filters && typeof srv.filters === 'object') {
+      setFilters(srv.filters as FilterConfig);
+    }
+    if (Array.isArray(srv.customGroupIds)) {
+      setCustomGroupIds(new Set(srv.customGroupIds as number[]));
+    }
+    if (Array.isArray(srv.customPresets)) {
+      setCustomPresets(srv.customPresets as FilterPreset[]);
+    }
+    if (Array.isArray(srv.playedCoupons)) {
+      setPlayedCoupons(srv.playedCoupons as PlayedCoupon[]);
+    }
+    if (Array.isArray(srv.historyWeeks)) {
+      setHistoryWeeks(srv.historyWeeks as HistoryWeek[]);
+    }
+    if (srv.userNotes && typeof srv.userNotes === 'object') {
+      setUserNotes(srv.userNotes as Record<number, string>);
+    }
+    if (Array.isArray(srv.ytChannels)) {
+      setYtChannels(srv.ytChannels as YouTubeChannel[]);
+    }
+    if (srv.matchResults && typeof srv.matchResults === 'object') {
+      setMatchResults(srv.matchResults as Record<number, PickOption | null>);
+    }
+    if (srv.matchScores && typeof srv.matchScores === 'object') {
+      setMatchScores(srv.matchScores as Record<number, string>);
+    }
+    if (srv.aiCoupon && typeof srv.aiCoupon === 'object') {
+      setAiCoupon(srv.aiCoupon as AiCouponData);
+    }
+    if ('geminiCoupon' in srv) {
+      setGeminiCoupon((srv.geminiCoupon as GeminiCouponData | null) ?? null);
+    }
+    const srvLive = srv.liveBulletin as Partial<LiveBulletinState> | undefined;
+    if (srvLive && Array.isArray(srvLive.matches) && srvLive.matches.length === 15) {
+      setLiveBulletin({
+        weekNo: typeof srvLive.weekNo === 'number' ? srvLive.weekNo : (typeof srv.weekNo === 'number' ? srv.weekNo : weekNoRef.current),
+        matches: srvLive.matches,
+        matchResults: (srvLive.matchResults as Record<number, PickOption | null>) || {},
+        matchScores: (srvLive.matchScores as Record<number, string>) || {},
+        liveStatuses: (srvLive.liveStatuses as Record<number, LiveMatchStatus>) || {},
+        allFinishedAtISO: typeof srvLive.allFinishedAtISO === 'string' ? srvLive.allFinishedAtISO : null
+      });
+    } else if (Array.isArray(srv.matches) && srv.matches.length === 15) {
+      setLiveBulletin({
+        weekNo: typeof srv.weekNo === 'number' ? srv.weekNo : weekNoRef.current,
+        matches: srv.matches as MatchItem[],
+        matchResults: (srv.matchResults as Record<number, PickOption | null>) || {},
+        matchScores: (srv.matchScores as Record<number, string>) || {},
+        liveStatuses: {},
+        allFinishedAtISO: null
+      });
+    }
+    lastSyncedJsonRef.current = JSON.stringify(srv);
+  }, []);
+
+  // Verify PIN session status on mount
+  useEffect(() => {
+    setOnUnauthorizedHandler(() => {
+      setDbHydrated(false);
+      setAuthStatus('locked');
+    });
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await apiFetch('/api/auth/status');
+        if (!res.ok) {
+          if (!cancelled) setAuthStatus('locked');
+          return;
+        }
+        const data = (await res.json()) as {
+          authenticated?: boolean;
+          needsSetup?: boolean;
+        };
+        if (cancelled) return;
+        setAuthNeedsSetup(Boolean(data.needsSetup));
+        setAuthStatus(data.authenticated ? 'unlocked' : 'locked');
+      } catch {
+        if (!cancelled) setAuthStatus('locked');
+      }
+    })();
+    return () => {
+      cancelled = true;
+      setOnUnauthorizedHandler(null);
+    };
+  }, []);
+
+  // Hydrate shared cross-device state from Neon PostgreSQL once unlocked
+  const fetchServerState = useCallback(async (seedIfEmpty: boolean) => {
+    try {
+      const res = await apiFetch('/api/state');
+      if (!res.ok) return;
+      const payload = (await res.json()) as {
+        exists?: boolean;
+        state?: Record<string, unknown> | null;
+      };
+      if (payload.exists && payload.state && typeof payload.state === 'object') {
+        const incomingJson = JSON.stringify(payload.state);
+        if (incomingJson !== lastSyncedJsonRef.current) {
+          applyServerStateSnapshot(payload.state);
+        }
+      } else if (seedIfEmpty) {
+        const initialJson = JSON.stringify(syncedStateRef.current);
+        lastSyncedJsonRef.current = initialJson;
+        await apiFetch('/api/state', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ state: syncedStateRef.current })
+        });
+      }
+    } catch {
+      // Keep local fallback quietly if transient network issue
+    } finally {
+      setDbHydrated(true);
+    }
+  }, [applyServerStateSnapshot]);
+
+  useEffect(() => {
+    if (authStatus !== 'unlocked') {
+      setDbHydrated(false);
+      return;
+    }
+    void fetchServerState(true);
+  }, [authStatus, fetchServerState]);
+
+  // Debounced Neon PostgreSQL sync on any state mutation
+  useEffect(() => {
+    if (authStatus !== 'unlocked' || !dbHydrated) return;
+    if (syncSkipRef.current) {
+      syncSkipRef.current = false;
+      return;
+    }
+    const serialized = JSON.stringify(syncedStatePayload);
+    if (serialized === lastSyncedJsonRef.current) return;
+
+    dirtySinceHydrateRef.current = true;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const res = await apiFetch('/api/state', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ state: syncedStatePayload })
+          });
+          if (res.ok) {
+            lastSyncedJsonRef.current = serialized;
+          }
+        } catch {
+          // Retry on next change
+        } finally {
+          dirtySinceHydrateRef.current = false;
+        }
+      })();
+    }, 700);
+    return () => window.clearTimeout(timer);
+  }, [authStatus, dbHydrated, syncedStatePayload]);
+
+  // Pull remote updates when returning to tab/app on mobile or desktop
+  useEffect(() => {
+    if (authStatus !== 'unlocked' || !dbHydrated) return;
+    const handleFocus = () => {
+      if (!dirtySinceHydrateRef.current) {
+        void fetchServerState(false);
+      }
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible' && !dirtySinceHydrateRef.current) {
+        void fetchServerState(false);
+      }
+    };
+    window.addEventListener('focus', handleFocus);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('focus', handleFocus);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [authStatus, dbHydrated, fetchServerState]);
+
+  const handleLockApp = useCallback(async () => {
+    try {
+      await apiFetch('/api/auth/logout', { method: 'POST' });
+    } catch {
+      // ignore network failure during lock
+    }
+    setInMemoryAuthToken(null);
+    setDbHydrated(false);
+    setAuthStatus('locked');
+  }, []);
+
+  const liveFixtureSig = useMemo(
+    () => getFixtureSig(liveBulletin.matches),
+    [liveBulletin.matches]
+  );
+  const playFixtureSig = useMemo(() => getFixtureSig(matches), [matches]);
+
+  // Stamp legacy coupons that have no fixtureSig with the currently tracked live week so future weeks don't mix
+  useEffect(() => {
+    if (authStatus !== 'unlocked' || !dbHydrated || !liveFixtureSig) return;
+    setPlayedCoupons((prev) => {
+      if (!prev.some((c) => !c.fixtureSig)) return prev;
+      return prev.map((c) =>
+        c.fixtureSig
+          ? c
+          : {
+              ...c,
+              weekNo: liveBulletin.weekNo,
+              fixtureSig: liveFixtureSig
+            }
+      );
+    });
+  }, [authStatus, dbHydrated, liveFixtureSig, liveBulletin.weekNo]);
+
+  const liveWeekPlayedCoupons = useMemo(() => {
+    return playedCoupons.filter((c) => !c.fixtureSig || c.fixtureSig === liveFixtureSig);
+  }, [playedCoupons, liveFixtureSig]);
+
+  // Automatic 13 / 14 / 15 Win Detection & Notification across played coupons of the live tracked week
+  const winSummary = useMemo(() => {
+    const playedList = liveWeekPlayedCoupons.filter((c) => c.isPlayed && c.columns.length > 0);
+    let won15 = 0;
+    let won14 = 0;
+    let won13 = 0;
+    const couponNames: string[] = [];
+
+    for (const cp of playedList) {
+      let cpWon = false;
+      for (const col of cp.columns) {
+        let correct = 0;
+        for (let i = 0; i < liveBulletin.matches.length; i++) {
+          const res = liveBulletin.matchResults[liveBulletin.matches[i].id];
+          if (res && col[i] === res) correct++;
+        }
+        if (correct === 15) {
+          won15++;
+          cpWon = true;
+        } else if (correct === 14) {
+          won14++;
+          cpWon = true;
+        } else if (correct === 13) {
+          won13++;
+          cpWon = true;
+        }
+      }
+      if (cpWon) {
+        couponNames.push(cp.name.replace(/\s*\([^)]*\)\s*$/, '').trim());
+      }
+    }
+
+    return {
+      won15,
+      won14,
+      won13,
+      totalWinningCols: won15 + won14 + won13,
+      couponNames,
+      signature: `${liveFixtureSig}:${won15}:${won14}:${won13}`
+    };
+  }, [liveWeekPlayedCoupons, liveBulletin.matches, liveBulletin.matchResults, liveFixtureSig]);
+
+  const prevWinCountRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (authStatus !== 'unlocked' || !dbHydrated) {
+      prevWinCountRef.current = null;
+      return;
+    }
+    const nextTotal = winSummary.won15 * 10000 + winSummary.won14 * 100 + winSummary.won13;
+    if (prevWinCountRef.current === null) {
+      prevWinCountRef.current = nextTotal;
+      return;
+    }
+    const prevTotal = prevWinCountRef.current;
+    prevWinCountRef.current = nextTotal;
+
+    if (nextTotal > prevTotal && winSummary.totalWinningCols > 0) {
+      const parts = [
+        winSummary.won15 > 0 ? `${winSummary.won15} kolon 15 BİLDİ` : '',
+        winSummary.won14 > 0 ? `${winSummary.won14} kolon 14 BİLDİ` : '',
+        winSummary.won13 > 0 ? `${winSummary.won13} kolon 13 BİLDİ` : ''
+      ].filter(Boolean);
+      showToast(`TEBRİKLER! Kazanç Bildirimi: ${parts.join(' · ')}`);
+    }
+  }, [authStatus, dbHydrated, winSummary, showToast]);
 
   const excludedColumnKeys = useMemo(() => {
     const set = new Set<string>();
     playedCoupons.forEach((cp) => {
       if (!cp.isPlayed) return;
+      if (cp.fixtureSig && cp.fixtureSig !== playFixtureSig) return;
       cp.columns.forEach((col) => set.add(col.join('')));
     });
     return set;
-  }, [playedCoupons]);
+  }, [playedCoupons, playFixtureSig]);
 
   // Live, pure branch-and-bound calculation (no stale state, no noisy toasts)
   const generation = useMemo(() => {
@@ -281,18 +729,19 @@ export default function App() {
     excludedColumnKeys
   ]);
 
-  // Compute AI coupon (with all 3 filter options & applied filters) on initial load if empty or missing metadata
+  // Compute AI coupon (with all 3 filter options, applied filters & strategy comment) after DB hydration if empty or missing metadata
   useEffect(() => {
+    if (authStatus !== 'unlocked' || !dbHydrated || matches.length !== 15) return;
     if (
-      (aiCoupon.columns.length === 0 ||
-        !aiCoupon.stats ||
-        !aiCoupon.variants ||
-        !aiCoupon.variants.g14 ||
-        !aiCoupon.variants.g13 ||
-        !aiCoupon.variants.g12 ||
-        !aiCoupon.appliedFilters ||
-        !aiCoupon.systemMode) &&
-      matches.length === 15
+      aiCoupon.columns.length === 0 ||
+      !aiCoupon.stats ||
+      !aiCoupon.variants ||
+      !aiCoupon.variants.g14 ||
+      !aiCoupon.variants.g13 ||
+      !aiCoupon.variants.g12 ||
+      !aiCoupon.appliedFilters ||
+      !aiCoupon.systemMode ||
+      !aiCoupon.comment
     ) {
       const generated = buildAiCoupon({
         matches,
@@ -307,7 +756,18 @@ export default function App() {
       setAiCoupon(generated);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [authStatus, dbHydrated]);
+
+  // Clear stale Gemini coupon if the app bulletin has moved to another week while geminiCoupon holds an older week
+  useEffect(() => {
+    if (!geminiCoupon || geminiCoupon.matches.length !== 15 || matches.length !== 15) return;
+    if (geminiCoupon.isManual || geminiCoupon.searchDateLabel === 'Manuel') return;
+    const activeSig = matches.map((m) => `${m.home}|${m.away}`).join(',');
+    const gemSig = geminiCoupon.matches.map((m) => `${m.home}|${m.away}`).join(',');
+    if (gemSig !== activeSig) {
+      setGeminiCoupon(null);
+    }
+  }, [matches, geminiCoupon]);
 
   // Keep AI coupon synced with latest Gemini coupon picks (40% Gemini weighting)
   const geminiPicksSignature = useMemo(() => {
@@ -482,6 +942,8 @@ export default function App() {
         createdAtISO: now.toISOString(),
         unitPrice,
         isPlayed,
+        weekNo: weekNoRef.current,
+        fixtureSig: getFixtureSig(matchesRef.current),
         columns: cols.map((c) => [...c])
       };
       setPlayedCoupons((prev) => [newCoupon, ...prev]);
@@ -681,7 +1143,9 @@ export default function App() {
 
   const handleArchiveWeek = useCallback(
     (cols: PickOption[][], uPrice: number, isPlayed: boolean) => {
-      const playedMatches = matches.filter((m) => !!matchResults[m.id]).length;
+      const targetMatches = liveBulletin.matches;
+      const targetResults = liveBulletin.matchResults;
+      const playedMatches = targetMatches.filter((m) => !!targetResults[m.id]).length;
       if (playedMatches === 0) {
         showToast('Arşivlemek için önce Canlı Takip modundan en az bir maç sonucu girin.');
         return;
@@ -694,8 +1158,8 @@ export default function App() {
       let bestHit = 0;
       const colSummaries = cols.map((col) => {
         let hits = 0;
-        for (let i = 0; i < matches.length; i++) {
-          if (matchResults[matches[i].id] && col[i] === matchResults[matches[i].id]) hits++;
+        for (let i = 0; i < targetMatches.length; i++) {
+          if (targetResults[targetMatches[i].id] && col[i] === targetResults[targetMatches[i].id]) hits++;
         }
         if (hits > bestHit) bestHit = hits;
         return { col: col.join('-'), hits };
@@ -704,7 +1168,7 @@ export default function App() {
       const now = new Date();
       const entry: HistoryWeek = {
         id: `wk_${Date.now()}`,
-        title: `${weekNo}. Hafta Kuponu (${now.toLocaleDateString('tr-TR')})`,
+        title: `${liveBulletin.weekNo}. Hafta Kuponu (${now.toLocaleDateString('tr-TR')})`,
         createdAtISO: now.toISOString(),
         playedMatches,
         totalColumns: cols.length,
@@ -723,15 +1187,16 @@ export default function App() {
       setActiveTab('history');
       showToast('Hafta geçmiş arşive eklendi.');
     },
-    [matches, matchResults, weekNo, showToast]
+    [liveBulletin, showToast]
   );
 
   const warmupRetryRef = useRef<number | null>(null);
   const warmupCountRef = useRef(0);
 
   const applyAutoData = useCallback(async () => {
+    if (authStatus !== 'unlocked') return;
     try {
-      const res = await fetch('/api/auto-data');
+      const res = await apiFetch('/api/auto-data');
       if (!res.ok) return;
       const payload = await res.json();
       const data = payload?.bulletin;
@@ -828,54 +1293,110 @@ export default function App() {
           };
         });
 
-        setMatches((prev) => {
-          const oldKey = prev.map((m) => `${m.home}|${m.away}`).join(',');
-          const newKey = nextMatches.map((m) => `${m.home}|${m.away}`).join(',');
-          if (oldKey !== newKey) {
-            return nextMatches;
-          }
-          return nextMatches.map((nm, i) => {
-            const oldM = prev[i];
-            if (!oldM) return nm;
-            const keepLocalIntel =
-              oldM.intelUpdatedAt && (!intelStamp || oldM.intelUpdatedAt >= intelStamp);
-            return keepLocalIntel
-              ? {
-                  ...nm,
-                  missing: oldM.missing,
-                  lineups: oldM.lineups,
-                  highlights: oldM.highlights,
-                  intelUpdatedAt: oldM.intelUpdatedAt,
-                  intelSources: oldM.intelSources,
-                  intelProvider: oldM.intelProvider
-                }
-              : nm;
-          });
-        });
-
         const oldKey = matchesRef.current.map((m) => `${m.home}|${m.away}`).join(',');
         const newKey = nextMatches.map((m) => `${m.home}|${m.away}`).join(',');
-        if (oldKey === newKey) {
-          const resUpdates: Record<number, PickOption | null> = {};
-          const scoreUpdates: Record<number, string> = {};
-          nextMatches.forEach((m) => {
-            if (m.live_result) resUpdates[m.id] = m.live_result;
-            if (m.live_score) scoreUpdates[m.id] = m.live_score;
-          });
-          if (Object.keys(resUpdates).length > 0) {
-            setMatchResults((prev) => ({ ...prev, ...resUpdates }));
-          }
-          if (Object.keys(scoreUpdates).length > 0) {
-            setMatchScores((prev) => ({ ...prev, ...scoreUpdates }));
-          }
-        } else {
-          setSelections({});
-          setMatchResults({});
-          setMatchScores({});
-          setFilters(createDefaultFilters(nextMatches));
-        }
+        const srvWeek = typeof data.week === 'number' ? data.week : weekNoRef.current;
+        const allowBulletinReplace = oldKey === newKey || srvWeek >= weekNoRef.current;
 
-        if (data.week) setWeekNo(data.week);
+        if (allowBulletinReplace) {
+          setMatches((prev) => {
+            if (oldKey !== newKey) {
+              return nextMatches;
+            }
+            return nextMatches.map((nm, i) => {
+              const oldM = prev[i];
+              if (!oldM) return nm;
+              const keepLocalIntel =
+                oldM.intelUpdatedAt && (!intelStamp || oldM.intelUpdatedAt >= intelStamp);
+              return keepLocalIntel
+                ? {
+                    ...nm,
+                    missing: oldM.missing,
+                    lineups: oldM.lineups,
+                    highlights: oldM.highlights,
+                    intelUpdatedAt: oldM.intelUpdatedAt,
+                    intelSources: oldM.intelSources,
+                    intelProvider: oldM.intelProvider
+                  }
+                : nm;
+            });
+          });
+
+          if (oldKey === newKey) {
+            const resUpdates: Record<number, PickOption | null> = {};
+            const scoreUpdates: Record<number, string> = {};
+            nextMatches.forEach((m) => {
+              if (m.live_result) resUpdates[m.id] = m.live_result;
+              if (m.live_score) scoreUpdates[m.id] = m.live_score;
+            });
+            if (Object.keys(resUpdates).length > 0) {
+              setMatchResults((prev) => ({ ...prev, ...resUpdates }));
+            }
+            if (Object.keys(scoreUpdates).length > 0) {
+              setMatchScores((prev) => ({ ...prev, ...scoreUpdates }));
+            }
+            if (getFixtureSig(liveBulletinRef.current.matches) === newKey) {
+              setLiveBulletin((prev) =>
+                withUpdatedLiveCompletion({
+                  ...prev,
+                  weekNo: srvWeek || prev.weekNo,
+                  matches: nextMatches,
+                  matchResults:
+                    Object.keys(resUpdates).length > 0
+                      ? { ...prev.matchResults, ...resUpdates }
+                      : prev.matchResults,
+                  matchScores:
+                    Object.keys(scoreUpdates).length > 0
+                      ? { ...prev.matchScores, ...scoreUpdates }
+                      : prev.matchScores
+                })
+              );
+            }
+          } else {
+            // If liveBulletin was only the empty initial hardcoded placeholder with zero results/coupons, adopt the real fetched bulletin;
+            // otherwise NEVER overwrite liveBulletin until all 15 matches finish + 24 hours pass!
+            const initialPlaceholderSig = getFixtureSig(INITIAL_MATCHES);
+            const curLive = liveBulletinRef.current;
+            const curLiveSig = getFixtureSig(curLive.matches);
+            const isEmptyPlaceholder =
+              curLiveSig === initialPlaceholderSig &&
+              srvWeek > INITIAL_WEEK_NO &&
+              Object.keys(curLive.matchResults).length === 0 &&
+              Object.keys(curLive.matchScores).length === 0 &&
+              playedCoupons.length === 0;
+
+            if (isEmptyPlaceholder) {
+              setLiveBulletin({
+                weekNo: srvWeek,
+                matches: nextMatches,
+                matchResults: {},
+                matchScores: {},
+                liveStatuses: {},
+                allFinishedAtISO: null
+              });
+            }
+
+            setSelections({});
+            setMatchResults({});
+            setMatchScores({});
+            setGeminiCoupon(null);
+            setFilters(createDefaultFilters(nextMatches));
+            setAiCoupon((prevAi) =>
+              buildAiCoupon({
+                matches: nextMatches,
+                ytChannels,
+                geminiCoupon: null,
+                unitPrice,
+                minTL: prevAi.minTL || 300,
+                maxTL: prevAi.maxTL || 400,
+                strategy: prevAi.strategy || 'balanced',
+                preferredProfile: prevAi.activeProfile || 'wide'
+              })
+            );
+          }
+
+          if (data.week) setWeekNo(data.week);
+        }
       }
 
       if (Array.isArray(data?.youtube_channels) && data.youtube_channels.length > 0) {
@@ -907,19 +1428,20 @@ export default function App() {
     } catch {
       // Keep local data silently if automatic background sync fails
     }
-  }, []);
+  }, [authStatus, playedCoupons.length, unitPrice, ytChannels]);
 
   const liveInFlightRef = useRef(false);
 
   const syncLiveScores = useCallback(async () => {
-    if (liveInFlightRef.current || matchesRef.current.length === 0) return;
+    const targetLiveMatches = liveBulletinRef.current.matches;
+    if (authStatus !== 'unlocked' || liveInFlightRef.current || targetLiveMatches.length === 0) return;
     liveInFlightRef.current = true;
     try {
-      const res = await fetch('/api/live-scores', {
+      const res = await apiFetch('/api/live-scores', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          matches: matchesRef.current.map((m) => ({
+          matches: targetLiveMatches.map((m) => ({
             id: m.id,
             home: m.home,
             away: m.away,
@@ -959,12 +1481,30 @@ export default function App() {
         }
       }
 
-      setLiveStatuses(statusNext);
-      if (Object.keys(resultPatch).length > 0) {
-        setMatchResults((prev) => ({ ...prev, ...resultPatch }));
-      }
-      if (Object.keys(scorePatch).length > 0) {
-        setMatchScores((prev) => ({ ...prev, ...scorePatch }));
+      const polledSig = getFixtureSig(targetLiveMatches);
+      setLiveBulletin((prev) => {
+        if (getFixtureSig(prev.matches) !== polledSig) return prev;
+        return withUpdatedLiveCompletion({
+          ...prev,
+          liveStatuses: statusNext,
+          matchResults:
+            Object.keys(resultPatch).length > 0
+              ? { ...prev.matchResults, ...resultPatch }
+              : prev.matchResults,
+          matchScores:
+            Object.keys(scorePatch).length > 0
+              ? { ...prev.matchScores, ...scorePatch }
+              : prev.matchScores
+        });
+      });
+
+      if (polledSig === getFixtureSig(matchesRef.current)) {
+        if (Object.keys(resultPatch).length > 0) {
+          setMatchResults((prev) => ({ ...prev, ...resultPatch }));
+        }
+        if (Object.keys(scorePatch).length > 0) {
+          setMatchScores((prev) => ({ ...prev, ...scorePatch }));
+        }
       }
       setHasLiveMatch(Boolean(payload.hasLive));
       setLastLiveSyncISO(payload.updatedAtISO || new Date().toISOString());
@@ -973,10 +1513,56 @@ export default function App() {
     } finally {
       liveInFlightRef.current = false;
     }
-  }, []);
+  }, [authStatus]);
 
-  // Automatic scheduled bulletin & intel sync on load and every 15 minutes
+  // Automatic transition of liveBulletin: ONLY after all 15 matches finish AND 24 hours have passed
+  const checkAndAdvanceLiveBulletin = useCallback(() => {
+    if (authStatus !== 'unlocked' || !dbHydrated) return;
+    if (matches.length !== 15) return;
+
+    const currentLive = liveBulletinRef.current;
+    const curLiveSig = getFixtureSig(currentLive.matches);
+    const curPlaySig = getFixtureSig(matches);
+    if (!curPlaySig || curLiveSig === curPlaySig) return;
+
+    const { allFinished, estimatedFinishedAtMs } = evaluateLiveCompletion(currentLive);
+    if (!allFinished) return;
+
+    const finishISO = currentLive.allFinishedAtISO || new Date(estimatedFinishedAtMs ?? Date.now()).toISOString();
+    const finishMs = Date.parse(finishISO);
+    if (!Number.isFinite(finishMs)) return;
+
+    if (!currentLive.allFinishedAtISO) {
+      setLiveBulletin((prev) => ({ ...prev, allFinishedAtISO: finishISO }));
+    }
+
+    if (Date.now() - finishMs >= LIVE_SWITCH_DELAY_MS) {
+      const oldWeek = currentLive.weekNo;
+      setLiveBulletin({
+        weekNo,
+        matches,
+        matchResults: {},
+        matchScores: {},
+        liveStatuses: {},
+        allFinishedAtISO: null
+      });
+      setHasLiveMatch(false);
+      showToast(`${oldWeek}. hafta maçları tamamlanıp 1 gün dolduğu için Canlı Takip ${weekNo}. haftaya güncellendi.`);
+      window.setTimeout(() => {
+        void syncLiveScores();
+      }, 250);
+    }
+  }, [authStatus, dbHydrated, matches, weekNo, showToast, syncLiveScores]);
+
   useEffect(() => {
+    checkAndAdvanceLiveBulletin();
+    const timer = window.setInterval(checkAndAdvanceLiveBulletin, 60_000);
+    return () => window.clearInterval(timer);
+  }, [checkAndAdvanceLiveBulletin, liveBulletin]);
+
+  // Automatic scheduled bulletin & intel sync once unlocked + hydrated
+  useEffect(() => {
+    if (authStatus !== 'unlocked' || !dbHydrated) return;
     void applyAutoData();
     const timer = setInterval(() => {
       void applyAutoData();
@@ -985,25 +1571,27 @@ export default function App() {
       clearInterval(timer);
       if (warmupRetryRef.current) window.clearTimeout(warmupRetryRef.current);
     };
-  }, [applyAutoData]);
+  }, [authStatus, dbHydrated, applyAutoData]);
 
   // Automatic live score polling: 30s during active match hours / live games, 3m when idle
   const inLiveWindow = useMemo(
-    () => hasLiveMatch || isMatchWindowActive(matches, liveStatuses),
-    [hasLiveMatch, matches, liveStatuses]
+    () => hasLiveMatch || isMatchWindowActive(liveBulletin.matches, liveBulletin.liveStatuses),
+    [hasLiveMatch, liveBulletin.matches, liveBulletin.liveStatuses]
   );
 
   useEffect(() => {
+    if (authStatus !== 'unlocked' || !dbHydrated) return;
     void syncLiveScores();
-  }, [syncLiveScores, activeTab, bulletinMode]);
+  }, [authStatus, dbHydrated, syncLiveScores, activeTab, bulletinMode]);
 
   useEffect(() => {
+    if (authStatus !== 'unlocked' || !dbHydrated) return;
     const intervalMs = inLiveWindow ? 30_000 : 180_000;
     const timer = setInterval(() => {
       void syncLiveScores();
     }, intervalMs);
     return () => clearInterval(timer);
-  }, [syncLiveScores, inLiveWindow]);
+  }, [authStatus, dbHydrated, syncLiveScores, inLiveWindow]);
 
   const handleUpdateSquadInfo = useCallback(
     (
@@ -1039,7 +1627,7 @@ export default function App() {
     async (match: MatchItem, forceGemini = false) => {
       setRefreshingMatchId(match.id);
       try {
-        const res = await fetch('/api/intel/refresh-match', {
+        const res = await apiFetch('/api/intel/refresh-match', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -1143,7 +1731,7 @@ export default function App() {
   const handleSyncApiFootballBulletin = useCallback(async () => {
     setIsSyncingApiFootball(true);
     try {
-      const res = await fetch('/api/intel/scan-injuries', {
+      const res = await apiFetch('/api/intel/scan-injuries', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1242,6 +1830,18 @@ export default function App() {
       .sort((a, b) => (a.slice(3) + a.slice(0, 2) < b.slice(3) + b.slice(0, 2) ? -1 : 1));
     return ds.length > 0 ? `${ds[0]} – ${ds[ds.length - 1]}` : 'Hafta Programı';
   }, [matches]);
+
+  if (authStatus === 'checking') {
+    return (
+      <div className="min-h-screen bg-[#f4f7f5] flex items-center justify-center p-4 text-xs text-slate-600 font-medium">
+        Oturum kontrol ediliyor...
+      </div>
+    );
+  }
+
+  if (authStatus === 'locked') {
+    return <PinGate needsSetup={authNeedsSetup} onUnlocked={() => setAuthStatus('unlocked')} />;
+  }
 
   return (
     <div
@@ -1342,9 +1942,63 @@ export default function App() {
                 <Upload className="w-3.5 h-3.5 text-emerald-600" />
                 <span>Bülten Yükle</span>
               </button>
+              <button
+                type="button"
+                onClick={() => void handleLockApp()}
+                title="Uygulamayı PIN ile kilitle"
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-semibold bg-white/15 hover:bg-white/25 text-white border border-white/25 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Lock className="w-3.5 h-3.5" />
+                <span>Kilitle</span>
+              </button>
             </div>
           </div>
         </section>
+
+        {/* Automatic 13 / 14 / 15 Win Notification Banner */}
+        {winSummary.totalWinningCols > 0 && winBannerDismissedKey !== winSummary.signature && (
+          <div
+            role="status"
+            className="bg-emerald-600 text-white rounded-2xl px-4 py-3.5 shadow-sm flex flex-wrap items-center justify-between gap-3"
+          >
+            <div className="flex items-center gap-2.5 text-xs sm:text-sm font-bold">
+              <Trophy className="w-5 h-5 text-amber-300 shrink-0" />
+              <div>
+                <div>
+                  Kazanç Bildirimi:{' '}
+                  {[
+                    winSummary.won15 > 0 ? `${winSummary.won15} kolon 15 BİLDİ` : '',
+                    winSummary.won14 > 0 ? `${winSummary.won14} kolon 14 BİLDİ` : '',
+                    winSummary.won13 > 0 ? `${winSummary.won13} kolon 13 BİLDİ` : ''
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </div>
+                {winSummary.couponNames.length > 0 && (
+                  <div className="text-[11px] font-normal text-emerald-100 mt-0.5">
+                    Kuponlar: {winSummary.couponNames.join(', ')}
+                  </div>
+                )}
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setActiveTab('played')}
+                className="px-3 py-1.5 rounded-lg text-xs font-bold bg-white text-emerald-800 hover:bg-emerald-50 transition-colors cursor-pointer"
+              >
+                Kuponları Gör
+              </button>
+              <button
+                type="button"
+                onClick={() => setWinBannerDismissedKey(winSummary.signature)}
+                className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-emerald-700/70 hover:bg-emerald-700 text-white transition-colors cursor-pointer"
+              >
+                Kapat
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Active Tab View */}
         {activeTab === 'bulletin' && (
@@ -1368,13 +2022,79 @@ export default function App() {
             onClearSelections={handleClearSelections}
             bulletinMode={bulletinMode}
             onChangeBulletinMode={setBulletinMode}
-            matchResults={matchResults}
-            matchScores={matchScores}
-            onSetMatchResult={(id, res) => setMatchResults((p) => ({ ...p, [id]: res }))}
-            onSetMatchScore={(id, sc) => setMatchScores((p) => ({ ...p, [id]: sc }))}
+            liveWeekNo={liveBulletin.weekNo}
+            liveMatches={liveBulletin.matches}
+            liveAllFinishedAtISO={liveBulletin.allFinishedAtISO}
+            pendingNewWeekNo={liveFixtureSig !== playFixtureSig ? weekNo : null}
+            onForceSwitchLiveBulletin={() => {
+              setLiveBulletin({
+                weekNo,
+                matches,
+                matchResults: {},
+                matchScores: {},
+                liveStatuses: {},
+                allFinishedAtISO: null
+              });
+              setHasLiveMatch(false);
+              showToast(`Canlı Takip ${weekNo}. hafta bültenine geçirildi.`);
+              window.setTimeout(() => {
+                void syncLiveScores();
+              }, 200);
+            }}
+            matchResults={liveBulletin.matchResults}
+            matchScores={liveBulletin.matchScores}
+            onSetMatchResult={(id, res) => {
+              setLiveBulletin((prev) =>
+                withUpdatedLiveCompletion({
+                  ...prev,
+                  matchResults: { ...prev.matchResults, [id]: res }
+                })
+              );
+              if (liveFixtureSig === playFixtureSig) {
+                setMatchResults((p) => ({ ...p, [id]: res }));
+              }
+            }}
+            onSetMatchScore={(id, sc) => {
+              const trimmed = sc.trim();
+              let parsedRes: PickOption | null | undefined;
+              if (!trimmed) {
+                parsedRes = null;
+              } else {
+                const parsed = trimmed.match(/^(\d+)\s*[-:]\s*(\d+)$/);
+                if (parsed) {
+                  const hg = parseInt(parsed[1], 10);
+                  const ag = parseInt(parsed[2], 10);
+                  parsedRes = hg > ag ? '1' : hg < ag ? '2' : 'X';
+                }
+              }
+              setLiveBulletin((prev) =>
+                withUpdatedLiveCompletion({
+                  ...prev,
+                  matchScores: { ...prev.matchScores, [id]: sc },
+                  matchResults:
+                    parsedRes !== undefined
+                      ? { ...prev.matchResults, [id]: parsedRes }
+                      : prev.matchResults
+                })
+              );
+              if (liveFixtureSig === playFixtureSig) {
+                setMatchScores((p) => ({ ...p, [id]: sc }));
+                if (parsedRes !== undefined) {
+                  setMatchResults((p) => ({ ...p, [id]: parsedRes! }));
+                }
+              }
+            }}
             onClearMatchResults={() => {
-              setMatchResults({});
-              setMatchScores({});
+              setLiveBulletin((prev) => ({
+                ...prev,
+                matchResults: {},
+                matchScores: {},
+                allFinishedAtISO: null
+              }));
+              if (liveFixtureSig === playFixtureSig) {
+                setMatchResults({});
+                setMatchScores({});
+              }
               showToast('Canlı skor ve maç sonuçları sıfırlandı.');
             }}
             customBanko={customBanko}
@@ -1383,7 +2103,8 @@ export default function App() {
             onUpdateNote={(id, txt) => setUserNotes((p) => ({ ...p, [id]: txt }))}
             unitPrice={unitPrice}
             playedColumnCount={excludedColumnKeys.size}
-            liveStatuses={liveStatuses}
+            playedCoupons={liveWeekPlayedCoupons}
+            liveStatuses={liveBulletin.liveStatuses}
             filters={filters}
             onChangeFilters={setFilters}
             onResetFilters={() => {
@@ -1568,13 +2289,17 @@ export default function App() {
 
         {activeTab === 'played' && (
           <PlayedTab
-            matches={matches}
-            matchResults={matchResults}
-            matchScores={matchScores}
-            liveStatuses={liveStatuses}
+            matches={liveBulletin.matches}
+            matchResults={liveBulletin.matchResults}
+            matchScores={liveBulletin.matchScores}
+            liveStatuses={liveBulletin.liveStatuses}
             lastLiveSyncISO={lastLiveSyncISO}
             hasLiveMatch={hasLiveMatch}
-            playedCoupons={playedCoupons}
+            playedCoupons={
+              liveFixtureSig === playFixtureSig || liveWeekPlayedCoupons.length > 0
+                ? liveWeekPlayedCoupons
+                : playedCoupons
+            }
             activeCouponId={activePlayedCouponId}
             onSelectCouponId={setActivePlayedCouponId}
             generatedColumns={generation.columns}
@@ -1677,7 +2402,7 @@ export default function App() {
         couponName={packerState.couponName}
         columns={packerState.columns}
         unitPrice={packerState.unitPrice}
-        matches={matches}
+        matches={activeTab === 'played' ? liveBulletin.matches : matches}
       />
 
       <ImportBulletinModal

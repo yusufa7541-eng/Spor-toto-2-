@@ -28,6 +28,7 @@ import {
   LiveMatchStatus,
   MatchItem,
   PickOption,
+  PlayedCoupon,
   SystemMode,
   YouTubeChannel
 } from '../types/toto';
@@ -59,7 +60,13 @@ interface BulletinTabProps {
   onUpdateNote: (matchId: number, note: string) => void;
   unitPrice: number;
   playedColumnCount?: number;
+  playedCoupons?: PlayedCoupon[];
   liveStatuses?: Record<number, LiveMatchStatus>;
+  liveWeekNo?: number;
+  liveMatches?: MatchItem[];
+  liveAllFinishedAtISO?: string | null;
+  pendingNewWeekNo?: number | null;
+  onForceSwitchLiveBulletin?: () => void;
   filters: FilterConfig;
   onChangeFilters: (next: FilterConfig) => void;
   onResetFilters: () => void;
@@ -144,6 +151,49 @@ const SYSTEM_MODES: { id: SystemMode; label: string; desc: string }[] = [
   }
 ];
 
+const TR_MONTH_SHORT = [
+  'Oca',
+  'Şub',
+  'Mar',
+  'Nis',
+  'May',
+  'Haz',
+  'Tem',
+  'Ağu',
+  'Eyl',
+  'Eki',
+  'Kas',
+  'Ara'
+];
+
+function formatNesineDateParts(dateStr: string): { dayLabel: string; timeLabel: string } {
+  const s = (dateStr || '').trim();
+  const ddMmTime = s.match(/^(\d{1,2})\.(\d{1,2})\s+(\d{1,2}:\d{2})$/);
+  if (ddMmTime) {
+    const day = parseInt(ddMmTime[1], 10);
+    const monthIdx = parseInt(ddMmTime[2], 10) - 1;
+    const monthLabel = TR_MONTH_SHORT[monthIdx] ?? ddMmTime[2];
+    return { dayLabel: `${day} ${monthLabel}`, timeLabel: ddMmTime[3] };
+  }
+  const parts = s.split(/\s+/);
+  if (parts.length >= 2) {
+    return { dayLabel: parts.slice(0, -1).join(' '), timeLabel: parts[parts.length - 1] };
+  }
+  return { dayLabel: s || '–', timeLabel: '' };
+}
+
+function parseScoreLeader(scoreText: string, fallbackResult: PickOption | null): PickOption | null {
+  const m = (scoreText || '').trim().match(/^(\d+)\s*[-:]\s*(\d+)$/);
+  if (m) {
+    const hg = parseInt(m[1], 10);
+    const ag = parseInt(m[2], 10);
+    if (Number.isFinite(hg) && Number.isFinite(ag)) {
+      return hg > ag ? '1' : ag > hg ? '2' : 'X';
+    }
+  }
+  return fallbackResult;
+}
+
 interface BulletinNumberInputProps {
   value: number;
   min: number;
@@ -218,7 +268,13 @@ export const BulletinTab: React.FC<BulletinTabProps> = ({
   onUpdateNote,
   unitPrice,
   playedColumnCount = 0,
+  playedCoupons = [],
   liveStatuses = {},
+  liveWeekNo,
+  liveMatches,
+  liveAllFinishedAtISO = null,
+  pendingNewWeekNo = null,
+  onForceSwitchLiveBulletin,
   filters,
   onChangeFilters,
   onResetFilters,
@@ -247,6 +303,59 @@ export const BulletinTab: React.FC<BulletinTabProps> = ({
   const [filterImgError, setFilterImgError] = useState(false);
   const trCount = useMemo(() => matches.filter((m) => m.league === 'TR').length, [matches]);
   const euCount = useMemo(() => matches.filter((m) => m.league === 'EU').length, [matches]);
+
+  const displayLiveWeekNo = liveWeekNo ?? weekNo;
+  const displayLiveMatches = useMemo(
+    () => (liveMatches && liveMatches.length === 15 ? liveMatches : matches),
+    [liveMatches, matches]
+  );
+
+  const liveStats = useMemo(() => {
+    let finishedCount = 0;
+    for (const m of displayLiveMatches) {
+      const st = liveStatuses[m.id];
+      const res = matchResults[m.id];
+      if (st?.state === 'post' || (Boolean(res) && st?.state !== 'in')) {
+        finishedCount++;
+      }
+    }
+    let hoursRemaining: number | null = null;
+    if (finishedCount === 15 && liveAllFinishedAtISO) {
+      const ms = Date.parse(liveAllFinishedAtISO);
+      if (Number.isFinite(ms)) {
+        const diff = 24 * 60 * 60 * 1000 - (Date.now() - ms);
+        hoursRemaining = Math.max(0, Math.ceil(diff / (60 * 60 * 1000)));
+      }
+    }
+    return { finishedCount, hoursRemaining };
+  }, [displayLiveMatches, liveStatuses, matchResults, liveAllFinishedAtISO]);
+
+  const playedDist = useMemo(() => {
+    const liveSig = displayLiveMatches.map((m) => `${m.home}|${m.away}`).join(',');
+    const realPlayed = playedCoupons.filter(
+      (c) =>
+        c.isPlayed &&
+        (c.columns?.length ?? 0) > 0 &&
+        (!c.fixtureSig || c.fixtureSig === liveSig)
+    );
+    const totalCols = realPlayed.reduce((acc, c) => acc + c.columns.length, 0);
+    const byMatchId: Record<number, { '1': number; X: number; '2': number }> = {};
+    displayLiveMatches.forEach((m, idx) => {
+      let c1 = 0;
+      let cX = 0;
+      let c2 = 0;
+      for (const cp of realPlayed) {
+        for (const col of cp.columns) {
+          const pick = col[idx];
+          if (pick === '1') c1++;
+          else if (pick === 'X') cX++;
+          else if (pick === '2') c2++;
+        }
+      }
+      byMatchId[m.id] = { '1': c1, X: cX, '2': c2 };
+    });
+    return { totalCols, couponCount: realPlayed.length, byMatchId };
+  }, [playedCoupons, displayLiveMatches]);
 
   const stats = useMemo(() => {
     let selectedCount = 0;
@@ -414,7 +523,8 @@ export const BulletinTab: React.FC<BulletinTabProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* KPI Strip */}
+      {/* KPI Strip (Play Mode Only) */}
+      {bulletinMode === 'play' && (
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
         <div className="bg-white border border-slate-200/90 shadow-xs rounded-xl p-3.5">
           <div className="text-xs text-slate-500">Seçilen Maç</div>
@@ -467,18 +577,45 @@ export const BulletinTab: React.FC<BulletinTabProps> = ({
           </div>
         </div>
       </div>
+      )}
 
-      {/* Main Split-Pane: 15 Matches (7 cols) + Sticky Analysis (5 cols) */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-        <div className="lg:col-span-7 bg-white border border-slate-200/90 shadow-xs rounded-2xl overflow-hidden">
+      {/* Main Split-Pane (Play Mode) or Clean Full-Width List (Live Mode) */}
+      <div
+        className={
+          bulletinMode === 'play'
+            ? 'grid grid-cols-1 lg:grid-cols-12 gap-5 items-start'
+            : 'grid grid-cols-1 gap-5 items-start'
+        }
+      >
+        <div
+          className={`${
+            bulletinMode === 'play' ? 'lg:col-span-7' : 'w-full'
+          } bg-white border border-slate-200/90 shadow-xs rounded-2xl overflow-hidden`}
+        >
           {/* Toolbar Header */}
           <div className="px-3.5 py-3 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2.5">
             <div>
               <h2 className="text-sm font-bold text-slate-900">
-                {weekNo}. Hafta Bülteni
+                {bulletinMode === 'live'
+                  ? `${displayLiveWeekNo}. Hafta Canlı Takip`
+                  : `${weekNo}. Hafta Bülteni`}
               </h2>
-              <p className="hidden sm:block text-[11px] text-slate-500">
-                Satıra tıklayarak maç analizini sağ panelde inceleyin.
+              <p
+                className={`${
+                  bulletinMode === 'live' && pendingNewWeekNo !== null && pendingNewWeekNo !== undefined
+                    ? 'block'
+                    : 'hidden sm:block'
+                } text-[11px] text-slate-500`}
+              >
+                {bulletinMode === 'live'
+                  ? pendingNewWeekNo !== null && pendingNewWeekNo !== undefined
+                    ? liveStats.finishedCount === 15 && liveStats.hoursRemaining !== null
+                      ? `15/15 maç bitti · ${pendingNewWeekNo}. haftaya geçişe ~${liveStats.hoursRemaining} sa kaldı.`
+                      : `Yeni bülten (${pendingNewWeekNo}. hafta) hazır · Tüm maçlar bitip +24 sa dolunca güncellenecek (${liveStats.finishedCount}/15 bitti).`
+                    : playedDist.totalCols > 0
+                      ? `Oynadım işaretli ${playedDist.totalCols} kolondaki sonuç dağılımı ve canlı skorlar.`
+                      : 'Maç tarihleri, canlı skorlar ve oynadığınız kuponlardaki kolon dağılımı.'
+                  : 'Satıra tıklayarak maç analizini sağ panelde inceleyin.'}
               </p>
             </div>
 
@@ -545,20 +682,32 @@ export const BulletinTab: React.FC<BulletinTabProps> = ({
                   </button>
                 </>
               ) : (
-                <button
-                  type="button"
-                  onClick={onClearMatchResults}
-                  className="px-2 py-1 rounded-md text-[11px] font-medium bg-white hover:bg-rose-50 text-rose-600 border border-slate-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  Skorları Sıfırla
-                </button>
+                <>
+                  {pendingNewWeekNo !== null && pendingNewWeekNo !== undefined && onForceSwitchLiveBulletin && (
+                    <button
+                      type="button"
+                      onClick={onForceSwitchLiveBulletin}
+                      title={`${pendingNewWeekNo}. hafta maçlarına hemen geç`}
+                      className="px-2 py-1 rounded-md text-[11px] font-medium bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      {pendingNewWeekNo}. Haftaya Geç
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onClearMatchResults}
+                    className="px-2 py-1 rounded-md text-[11px] font-medium bg-white hover:bg-rose-50 text-rose-600 border border-slate-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Skorları Sıfırla
+                  </button>
+                </>
               )}
             </div>
           </div>
 
           {/* 15 Match Rows with Club Crests */}
           <div className="divide-y divide-slate-200/80">
-            {matches.map((m) => {
+            {(bulletinMode === 'live' ? displayLiveMatches : matches).map((m) => {
               const sel = selections[m.id] ?? [];
               const isOpen = expandedMatchIds.has(m.id);
               const fav = getFavoriteOutcome(m, customBanko);
@@ -567,47 +716,189 @@ export const BulletinTab: React.FC<BulletinTabProps> = ({
               const riskTags = getMatchRiskTags(m, evalData);
               const liveRes = matchResults[m.id] ?? null;
               const liveSt = liveStatuses[m.id];
+              const matchPlayed = playedDist.byMatchId[m.id] ?? { '1': 0, X: 0, '2': 0 };
+
+              const dateParts = formatNesineDateParts(m.date);
+
+              if (bulletinMode === 'live') {
+                const scoreText = matchScores[m.id] ?? '';
+                const leader = parseScoreLeader(scoreText, liveRes);
+                const statusLabel =
+                  liveSt?.state === 'in'
+                    ? liveSt.label || 'CANLI'
+                    : liveSt?.state === 'post' || liveRes
+                      ? liveSt?.label || 'MS'
+                      : '';
+
+                const homeCls =
+                  leader === '1'
+                    ? 'font-extrabold text-slate-950 bg-emerald-100/80 border border-emerald-300/90 px-1.5 py-0.5 rounded-md shadow-2xs'
+                    : leader === '2'
+                      ? 'font-medium text-slate-800'
+                      : 'font-semibold text-slate-900';
+
+                const awayCls =
+                  leader === '2'
+                    ? 'font-extrabold text-slate-950 bg-emerald-100/80 border border-emerald-300/90 px-1.5 py-0.5 rounded-md shadow-2xs'
+                    : leader === '1'
+                      ? 'font-medium text-slate-800'
+                      : 'font-semibold text-slate-900';
+
+                const scoreInputCls =
+                  leader === '1' || leader === '2'
+                    ? 'bg-emerald-50 border-emerald-400 text-emerald-950 focus:border-emerald-600'
+                    : leader === 'X'
+                      ? 'bg-amber-50 border-amber-300 text-amber-950 focus:border-amber-600'
+                      : 'bg-slate-50 border-slate-300 text-slate-900 placeholder-slate-400 focus:border-emerald-600';
+
+                return (
+                  <div key={m.id} className="px-2.5 sm:px-3.5 py-2 hover:bg-slate-50/80 transition-colors">
+                    <div className="flex items-stretch gap-2">
+                      {/* Main Match Info + Vertically Aligned 3-Column Score Row */}
+                      <div className="flex-1 min-w-0 space-y-1">
+                        {/* Minimalist Micro Header: # + Date/Time + League + Status */}
+                        <div className="flex items-center justify-between gap-2 text-[10px] leading-none">
+                          <div className="inline-flex items-center gap-1.5 text-slate-500 tabular-nums">
+                            <span className="font-mono font-bold text-slate-700">{m.id}.</span>
+                            <span>
+                              {dateParts.dayLabel}
+                              {dateParts.timeLabel ? ` ${dateParts.timeLabel}` : ''}
+                            </span>
+                            <span className="text-slate-300">·</span>
+                            <span className="text-slate-400">
+                              {m.league === 'TR' ? 'Süper Lig' : 'Avrupa'}
+                            </span>
+                          </div>
+                          {statusLabel && (
+                            <span
+                              className={`px-1.5 py-0.5 rounded border text-[9.5px] font-mono font-bold tabular-nums whitespace-nowrap ${
+                                liveSt?.state === 'in'
+                                  ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
+                                  : 'bg-slate-100 text-slate-700 border-slate-200'
+                              }`}
+                            >
+                              {statusLabel}
+                            </span>
+                          )}
+                        </div>
+
+                        {/* Vertically Aligned 3-Column Row: Home + Crest | Fixed Score | Crest + Away */}
+                        <div className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-1.5 sm:gap-2">
+                          <div className="flex items-center justify-end min-w-0">
+                            <div
+                              className={`inline-flex items-center justify-end gap-1.5 min-w-0 max-w-full text-[10px] sm:text-xs tracking-tight text-right transition-colors ${homeCls}`}
+                            >
+                              <span className="leading-tight break-words">{m.home}</span>
+                              <TeamCrest name={m.home} size="sm" />
+                            </div>
+                          </div>
+
+                          <div className="flex items-center justify-center shrink-0">
+                            <input
+                              type="text"
+                              value={scoreText}
+                              onChange={(e) => onSetMatchScore(m.id, e.target.value)}
+                              placeholder="– : –"
+                              aria-label={`${m.home} - ${m.away} skor`}
+                              className={`w-11 sm:w-12 h-6 text-center text-[11px] font-mono font-extrabold border rounded-md focus:outline-none tabular-nums ${scoreInputCls}`}
+                            />
+                          </div>
+
+                          <div className="flex items-center justify-start min-w-0">
+                            <div
+                              className={`inline-flex items-center justify-start gap-1.5 min-w-0 max-w-full text-[10px] sm:text-xs tracking-tight text-left transition-colors ${awayCls}`}
+                            >
+                              <TeamCrest name={m.away} size="sm" />
+                              <span className="leading-tight break-words">{m.away}</span>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Right-Pinned Stacked Played Column Counts (compact, fixed width for score alignment, no extra card height) */}
+                      <div
+                        title="Oynadım işaretli kuponlarınızdaki kolon dağılımı (1 / X / 2)"
+                        className="shrink-0 w-9 sm:w-10 border-l border-slate-200/80 pl-1.5 flex flex-col justify-center gap-0.5 text-[9px] font-mono leading-tight tabular-nums"
+                      >
+                        {PICK_OPTIONS.map((opt) => {
+                          const cnt = matchPlayed[opt];
+                          const isHit = leader === opt;
+                          const cellCls =
+                            cnt > 0
+                              ? isHit
+                                ? 'bg-slate-200/80 text-slate-950 font-bold'
+                                : 'text-slate-800 font-semibold'
+                              : isHit
+                                ? 'bg-slate-100 text-slate-600 font-semibold'
+                                : 'text-slate-400 font-normal';
+                          return (
+                            <div
+                              key={opt}
+                              className={`flex items-center justify-between gap-0.5 px-1 rounded-xs ${cellCls}`}
+                            >
+                              <span>{opt}</span>
+                              <span>{cnt}</span>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                );
+              }
 
               return (
                 <div key={m.id} className={isOpen ? 'bg-emerald-50/45' : ''}>
-                  <div className="px-3 py-2.5 hover:bg-slate-50/90 transition-colors flex items-start justify-between gap-2.5">
-                    {/* Left Column: Team Names on Top + Analizi Aç & Full Date/Time Underneath */}
-                    <div className="min-w-0 flex-1 space-y-1.5">
-                      <button
-                        type="button"
-                        onClick={() => onToggleExpandMatch(m.id)}
-                        className="flex items-center gap-2 min-w-0 w-full text-left cursor-pointer group pt-0.5"
-                      >
-                        <span className="w-6 h-6 rounded-md bg-slate-100 border border-slate-200 text-[11px] font-mono font-bold text-slate-700 flex items-center justify-center shrink-0 group-hover:border-emerald-500 group-hover:bg-emerald-50 group-hover:text-emerald-700 transition-colors">
-                          {m.id}
-                        </span>
-
-                        <div className="flex items-center gap-1.5 min-w-0 flex-1 text-[13px] font-semibold text-slate-900 group-hover:text-emerald-700 transition-colors">
-                          <span className="inline-flex items-center gap-1.5 min-w-0">
-                            <TeamCrest name={m.home} size="sm" />
-                            <span className="truncate">{m.home}</span>
+                  <div className="px-2.5 sm:px-3.5 py-2 hover:bg-slate-50/90 transition-colors space-y-1.5">
+                    {/* Minimalist Micro Header + Full-Width Team Names */}
+                    <button
+                      type="button"
+                      onClick={() => onToggleExpandMatch(m.id)}
+                      className="w-full text-left cursor-pointer group space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-2 text-[10px] leading-none">
+                        <div className="inline-flex items-center gap-1.5 text-slate-500 tabular-nums">
+                          <span
+                            className={`font-mono font-bold transition-colors ${
+                              isOpen ? 'text-emerald-700' : 'text-slate-700 group-hover:text-emerald-700'
+                            }`}
+                          >
+                            {m.id}.
                           </span>
-                          <span className="text-slate-400 font-normal shrink-0">–</span>
-                          <span className="inline-flex items-center gap-1.5 min-w-0">
-                            <TeamCrest name={m.away} size="sm" />
-                            <span className="truncate">{m.away}</span>
-                          </span>
-                        </div>
-                      </button>
-
-                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 pl-8">
-                        <span className="inline-flex items-center gap-1.5 text-[11px] text-slate-600 tabular-nums whitespace-nowrap">
-                          <span className="font-semibold text-slate-700">
-                            {m.league === 'TR' ? 'Süper Lig' : 'Avrupa'}
+                          <span>
+                            {dateParts.dayLabel}
+                            {dateParts.timeLabel ? ` ${dateParts.timeLabel}` : ''}
                           </span>
                           <span className="text-slate-300">·</span>
-                          <span className="font-mono font-medium text-slate-700">{m.date}</span>
-                        </span>
+                          <span>{m.league === 'TR' ? 'Süper Lig' : 'Avrupa'}</span>
+                          {riskTags.length > 0 && (
+                            <span className="text-amber-700 font-medium hidden sm:inline">
+                              · {riskTags[0]}
+                            </span>
+                          )}
+                        </div>
+                      </div>
 
+                      <div className="flex flex-nowrap items-center gap-1.5 min-w-0 w-full overflow-x-auto text-[10.5px] sm:text-xs font-semibold tracking-tight leading-none text-slate-900 group-hover:text-emerald-700 transition-colors whitespace-nowrap">
+                        <span className="inline-flex items-center gap-1 shrink-0">
+                          <TeamCrest name={m.home} size="sm" />
+                          <span>{m.home}</span>
+                        </span>
+                        <span className="text-slate-400 font-normal shrink-0">–</span>
+                        <span className="inline-flex items-center gap-1 shrink-0">
+                          <TeamCrest name={m.away} size="sm" />
+                          <span>{m.away}</span>
+                        </span>
+                      </div>
+                    </button>
+
+                    {/* Bottom Row: Analizi Aç pinned to bottom-left of card, 1/X/2 in right corner with Banko directly underneath */}
+                    <div className="flex items-end justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                         <button
                           type="button"
                           onClick={() => onToggleExpandMatch(m.id)}
-                          className={`px-2 py-0.5 rounded-md border text-[10px] font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                          className={`px-2 py-1 rounded border text-[10px] font-semibold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
                             isOpen
                               ? 'bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100'
                               : 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
@@ -615,28 +906,9 @@ export const BulletinTab: React.FC<BulletinTabProps> = ({
                         >
                           {isOpen ? 'Analizi Kapat' : 'Analizi Aç'}
                         </button>
-
-                        {(liveSt?.state === 'in' || liveSt?.state === 'post' || (matchScores[m.id] && liveRes)) && (
-                          <span
-                            className={`font-mono font-bold text-[10px] whitespace-nowrap ${
-                              liveSt?.state === 'in' ? 'text-emerald-700' : 'text-slate-800'
-                            }`}
-                          >
-                            {liveSt?.label || 'MS'} {matchScores[m.id] || ''}
-                          </span>
-                        )}
-
-                        {riskTags.length > 0 && (
-                          <span className="text-[10px] text-amber-700 font-medium hidden sm:inline">
-                            · {riskTags.slice(0, 2).join(' · ')}
-                          </span>
-                        )}
                       </div>
-                    </div>
 
-                    {/* Right Column: 1/X/2 Picks + Banko Directly Underneath */}
-                    <div className="flex flex-col items-end gap-1 shrink-0">
-                      {bulletinMode === 'play' ? (
+                      <div className="flex flex-col items-end gap-1 shrink-0 ml-auto">
                         <div className="flex items-center gap-1">
                           {PICK_OPTIONS.map((opt) => {
                             const active = sel.includes(opt);
@@ -651,77 +923,44 @@ export const BulletinTab: React.FC<BulletinTabProps> = ({
                                 key={opt}
                                 type="button"
                                 onClick={() => onTogglePick(m.id, opt)}
-                                className={`w-9 h-9 rounded-md border text-[11px] font-bold flex flex-col items-center justify-center leading-none transition-colors cursor-pointer ${
+                                className={`w-8 h-7 rounded border text-[10px] font-bold flex flex-col items-center justify-center leading-none transition-colors cursor-pointer ${
                                   active
                                     ? activeCls
                                     : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-slate-400 hover:bg-slate-100'
                                 }`}
                               >
                                 <span>{opt}</span>
-                                <span className="text-[9px] font-mono font-normal opacity-85 mt-0.5 tabular-nums">
+                                <span className="text-[8px] font-mono font-normal opacity-85 tabular-nums">
                                   %{m.pct[opt]}
                                 </span>
                               </button>
                             );
                           })}
                         </div>
-                      ) : (
-                        <div className="flex items-center gap-1">
-                          <input
-                            type="text"
-                            value={matchScores[m.id] ?? ''}
-                            onChange={(e) => onSetMatchScore(m.id, e.target.value)}
-                            placeholder="2-1"
-                            aria-label={`${m.home} - ${m.away} skor`}
-                            className="w-12 h-9 text-center text-[11px] font-mono bg-white border border-slate-300 rounded-md text-slate-900 placeholder-slate-400 focus:border-emerald-600 focus:outline-none"
-                          />
-                          {PICK_OPTIONS.map((opt) => {
-                            const active = liveRes === opt;
-                            const activeCls =
-                              opt === '1'
-                                ? 'bg-emerald-600 text-white border-emerald-600'
-                                : opt === 'X'
-                                  ? 'bg-amber-500 text-white border-amber-500'
-                                  : 'bg-blue-600 text-white border-blue-600';
+
+                        <div className="inline-flex items-center gap-1">
+                          <span className="text-[9px] font-medium text-slate-500 mr-0.5">Banko:</span>
+                          {PICK_OPTIONS.map((bOpt) => {
+                            const isB = fav === bOpt;
                             return (
                               <button
-                                key={opt}
+                                key={bOpt}
                                 type="button"
-                                onClick={() => onSetMatchResult(m.id, active ? null : opt)}
-                                className={`w-8 h-9 rounded-md border text-[11px] font-bold transition-colors cursor-pointer ${
-                                  active
-                                    ? activeCls
-                                    : 'bg-slate-50 text-slate-700 border-slate-200 hover:border-slate-400'
+                                onClick={() => onToggleCustomBanko(m.id, bOpt)}
+                                title={`Banko: ${bOpt}`}
+                                className={`w-5 h-5 rounded border text-[9px] font-mono font-bold transition-colors cursor-pointer ${
+                                  isB
+                                    ? isCustomFav
+                                      ? 'bg-amber-500 text-white border-amber-500'
+                                      : 'bg-emerald-600 text-white border-emerald-600'
+                                    : 'bg-white text-slate-500 border-slate-200 hover:border-slate-400'
                                 }`}
                               >
-                                {opt}
+                                {bOpt}
                               </button>
                             );
                           })}
                         </div>
-                      )}
-
-                      <div className="inline-flex items-center gap-1">
-                        <span className="text-[10px] font-medium text-slate-500 mr-0.5">Banko:</span>
-                        {PICK_OPTIONS.map((bOpt) => {
-                          const isB = fav === bOpt;
-                          return (
-                            <button
-                              key={bOpt}
-                              type="button"
-                              onClick={() => onToggleCustomBanko(m.id, bOpt)}
-                              className={`w-5 h-5 rounded border text-[10px] font-mono font-bold transition-colors cursor-pointer ${
-                                isB
-                                  ? isCustomFav
-                                    ? 'bg-amber-500 text-white border-amber-500'
-                                    : 'bg-emerald-600 text-white border-emerald-600'
-                                  : 'bg-white text-slate-500 border-slate-200 hover:border-slate-400'
-                              }`}
-                            >
-                              {bOpt}
-                            </button>
-                          );
-                        })}
                       </div>
                     </div>
                   </div>
@@ -748,8 +987,9 @@ export const BulletinTab: React.FC<BulletinTabProps> = ({
           </div>
         </div>
 
-        {/* Desktop Sticky Multi-Match Analysis Pane */}
-        <aside className="hidden lg:block lg:col-span-5 lg:sticky lg:top-20 space-y-4 max-h-[calc(100vh-8rem)] overflow-y-auto pr-1">
+        {/* Desktop Sticky Multi-Match Analysis Pane (Play mode only) */}
+        {bulletinMode === 'play' && (
+          <aside className="hidden lg:block lg:col-span-5 lg:sticky lg:top-20 space-y-4 max-h-[calc(100vh-8rem)] overflow-y-auto pr-1">
           {expandedMatches.length === 0 ? (
             <div className="bg-white border border-slate-200/90 shadow-xs rounded-2xl p-6 text-center space-y-2">
               <p className="text-sm font-semibold text-slate-900">Açık maç analizi yok</p>
@@ -801,7 +1041,8 @@ export const BulletinTab: React.FC<BulletinTabProps> = ({
               ))}
             </>
           )}
-        </aside>
+          </aside>
+        )}
       </div>
 
       {/* Filter & Guarantee Reduction Engine */}
